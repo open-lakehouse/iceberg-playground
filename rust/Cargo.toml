@@ -1,0 +1,71 @@
+[package]
+name = "iceberg-playground"
+version = "0.1.0"
+edition = "2024"
+# iceberg 0.11's MSRV.
+rust-version = "1.95"
+description = "Getting started with iceberg-rust against a local Unity Catalog Iceberg REST catalog"
+license = "Apache-2.0"
+publish = false
+
+[features]
+default = []
+# Lesson 06: SQL over the catalog with Apache DataFusion. Off by default because
+# DataFusion roughly triples the first build: `just rust::lesson 06`.
+datafusion = ["dep:datafusion", "dep:iceberg-datafusion"]
+
+[dependencies]
+# The iceberg-rust crates move in lockstep; bump them together.
+iceberg = "0.11"
+iceberg-catalog-rest = "0.11"
+# Since 0.11, storage backends live outside `iceberg`. OpenDAL provides s3://.
+iceberg-storage-opendal = { version = "0.11", default-features = false, features = ["opendal-s3"] }
+iceberg-datafusion = { version = "0.11", optional = true }
+datafusion = { version = "54", optional = true }
+# Not used directly. iceberg and iceberg-catalog-rest 0.11 build reqwest 0.12
+# with only `json` and leave TLS to the application, so without this every
+# https:// catalog URI fails with "invalid URL, scheme is not http". Cargo
+# unifies features, so this turns TLS on for their reqwest: rustls, trusting the
+# OS store (as curl does, corporate CAs included) plus Mozilla's roots for
+# minimal containers. OpenDAL's S3 client has its own TLS (reqwest 0.13).
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
+
+# Arrow / Parquet must match the versions iceberg 0.11 is built against.
+arrow-array = "58.4"
+arrow-cast = { version = "58.4", features = ["prettyprint"] }
+arrow-schema = "58.4"
+parquet = "58.4"
+
+anyhow = "1"
+dotenvy = "0.15"
+futures = "0.3"
+tokio = { version = "1.47", features = ["macros", "rt-multi-thread"] }
+uuid = { version = "1", features = ["v7"] }
+
+[[example]]
+name = "06_sql"
+required-features = ["datafusion"]
+
+# One binary runs every behaviour case against each backend (in-memory catalog,
+# Unity Catalog) with per-backend expectations; see tests/conformance/main.rs.
+[[test]]
+name = "conformance"
+path = "tests/conformance/main.rs"
+harness = false
+
+# Dependencies build without debuginfo: smaller binaries and faster links. This
+# crate keeps full debuginfo, so the debugger still works in lesson code.
+[profile.dev.package."*"]
+debug = false
+
+[lints.rust]
+unsafe_code = "forbid"
+# The DataFusion lesson binary is big enough that macOS ld notes its unwind
+# table (__eh_frame) exceeds 16MB for compact encoding. Harmless; silence it.
+linker_messages = "allow"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[dev-dependencies]
+libtest-mimic = "0.8.2"

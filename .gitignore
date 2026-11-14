@@ -22,3 +22,14 @@ rustc-ice-*.txt
 #  and can be added to the global gitignore or merged into this file.  For a more nuclear
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
+
+# Local environments: may hold UC_TOKEN and other secrets. Templates (*.example)
+# are committed.
+.env
+.env.*
+!.env*.example
+
+# macOS
+.DS_Store
+
+__pycache__

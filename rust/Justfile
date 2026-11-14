@@ -1,0 +1,78 @@
+# iceberg-rust recipes. From the repo root: `just rust::<recipe>`.
+# Recipes run in rust/; the root .env is loaded by the root Justfile, and the
+# crate also reads it itself (so plain `cargo` works too).
+
+# Lessons 01-05 in teaching order. 06 needs `--features datafusion`, so the
+# `lessons` recipe runs it separately.
+lessons := "01_connect 02_create_table 03_append 04_scan 05_time_travel"
+
+# Compile everything: library, lessons, and tests.
+[group('rust')]
+build:
+    cargo build --all-targets --all-features
+
+# The Unity Catalog tests are listed as ignored; run them with `just rust::test-it`.
+# Unit tests + doctests, and compile lessons 01-05 (06 needs the datafusion feature: `just rust::build`). No stack needed.
+[group('rust')]
+test:
+    cargo test
+
+# Each test works in its own throwaway namespace and cleans up after itself.
+# Extra args go to the test binary: `just rust::test-it concurrent --nocapture`.
+# Conformance suite on the in-memory catalog and the running Unity Catalog, plus the matrix.
+[group('rust')]
+test-it *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # The matrix header names the UC build: the local container's image, or
+    # whatever a remote target's env file sets as UC_RUNNING_IMAGE.
+    if [ -z "${UC_RUNNING_IMAGE:-}" ] && [ "${PLAYGROUND_TARGET:-local}" = local ]; then
+        UC_RUNNING_IMAGE="$(docker compose --project-directory .. ps unitycatalog --format '{{{{.Image}}' 2>/dev/null || true)"
+        export UC_RUNNING_IMAGE
+    fi
+    cargo test --test conformance -- --include-ignored {{args}}
+
+# Run one lesson by number or name: `just rust::lesson 03`, `just rust::lesson 02 --recreate`.
+[group('rust')]
+lesson id *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    name="$(cd examples && ls | sed -n 's/\.rs$//p' | grep -E "^{{id}}" | head -n1 || true)"
+    if [ -z "$name" ]; then
+        echo "No lesson matching '{{id}}'. Available:" >&2
+        (cd examples && ls | sed -n 's/\.rs$//p') >&2
+        exit 1
+    fi
+    features=""; [ "$name" = "06_sql" ] && features="--features datafusion"
+    cargo run --quiet $features --example "$name" -- {{args}}
+
+# Run lessons 01-06 from a fresh table (an end-to-end smoke test).
+[group('rust')]
+lessons:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for l in {{lessons}}; do
+        echo; echo "════ $l ════"
+        args=""; [ "$l" = "02_create_table" ] && args="--recreate"
+        cargo run --quiet --example "$l" -- $args
+        # Two appends, so lessons 04/05 have something to prune and time travel.
+        [ "$l" = "03_append" ] && cargo run --quiet --example "$l" >/dev/null
+    done
+    echo; echo "════ 06_sql ════"
+    cargo run --quiet --features datafusion --example 06_sql
+
+# rustfmt check + clippy (all targets, all features, warnings are errors).
+[group('rust')]
+lint:
+    cargo fmt --check
+    cargo clippy --all-targets --all-features -- -D warnings
+
+# Apply rustfmt.
+[group('rust')]
+fmt:
+    cargo fmt
+
+# Open the iceberg-rust API docs for the exact versions in Cargo.lock.
+[group('rust')]
+docs:
+    cargo doc --no-deps -p iceberg -p iceberg-catalog-rest -p iceberg-storage-opendal --open
