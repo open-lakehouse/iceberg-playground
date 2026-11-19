@@ -26,8 +26,10 @@ checkout of *this* repo, give it its own `COMPOSE_PROJECT_NAME` and ports in its
 
 ## Quickstart
 
-Requires docker (with compose), `just` ≥ 1.31 (for modules), `curl`, `jq`,
-and Rust installed through [rustup](https://rustup.rs/).
+Requires docker (with compose), `just` ≥ 1.50 (the tested module/environment
+behavior), `curl`, `jq`,
+Python ≥ 3.10 (standard library only), and Rust installed through
+[rustup](https://rustup.rs/).
 
 The checkout selects **Rust 1.100.0** in `rust-toolchain.toml`, including clippy,
 rustfmt, Rust sources, and rust-analyzer. With rustup, the first `cargo` or
@@ -57,19 +59,25 @@ Each lesson is a small, commented program. They build on one table,
 | 03 append | `just rust::lesson 03` | Arrow → Parquet writer stack, `fast_append` transactions, snapshots |
 | 04 scan | `just rust::lesson 04` | Projections, predicates, file pruning with `plan_files` |
 | 05 time travel | `just rust::lesson 05` | Snapshot history, `inspect()` metadata tables, reading old snapshots |
-| 06 SQL | `just rust::lesson 06` | DataFusion over the catalog: `SELECT`, `INSERT INTO` (first build is slow) |
+| 06 SQL | `just rust::lesson 06` | DataFusion over the catalog: `SELECT`, `INSERT INTO`, quoted identifiers that preserve configured names (first build is slow) |
 
 You can also run them directly: `cd rust && cargo run --example 03_append`. The
 crate reads the repo-root `.env` itself, so `just` isn't required.
+
+Lesson 06 quotes the catalog, namespace, and table as separate SQL identifiers.
+Mixed-case names, hyphens, keywords, and embedded double quotes therefore retain
+their configured meaning; the default table is written as
+`"unity"."iceberg_rust"."rides"`.
 
 ## Tests
 
 | Recipe | Needs the stack | Runs |
 |---|---|---|
-| `just test` | no | unit tests, doctests, and the conformance suite on iceberg-rust's in-memory catalog; compiles lessons 01–05 (06 is compiled by `just lint`) |
+| `just test` | no | Python recipe-dispatch and OAuth callback regressions, Rust unit tests, doctests, and the conformance suite on iceberg-rust's in-memory catalog; compiles lessons 01–05 (06 is compiled by `just lint`) |
 | `just test-it` | yes | the conformance suite on the in-memory catalog **and** Unity Catalog, then a side-by-side matrix |
+| `just rust::test-sql` | no | DataFusion SELECT/INSERT regressions for quoted catalog identifiers, including mixed case, punctuation, keywords, and embedded quotes |
 | `just lint` | no | `cargo fmt --check` + clippy, all targets and features, `-D warnings` |
-| `just ci` | starts it | lint → test → up → test-it |
+| `just ci` | starts it | lint → test → rust::test-sql → up → test-it |
 
 ### The conformance suite (`rust/tests/conformance/`)
 
@@ -140,8 +148,18 @@ bodies: to see why a request failed, replay it with `curl`.
 
 `just on <name> <recipe>` runs any recipe against `.env.<name>` instead of
 `.env`: lessons, `ls`, and the conformance suite (`just on ecs test-it` puts
-the remote UC in the unity column). Stack recipes (`up`, `down`, `clean`, ...)
-refuse to run for a remote target.
+the remote UC in the unity column). Caller-supplied environment variables take
+precedence over the selected file, including `UC_TOKEN`. Local dotenv-derived
+values are excluded from the target command and its child recipes. Stack recipes
+(`up`, `down`, `clean`, ...) refuse to run for a remote target.
+
+Run `just on` directly from your shell on **Linux or macOS**. The Python helper
+restores the launching just process's startup environment before selecting the
+target file; it does not print or save that environment. The initial just process
+can still evaluate its local token lookup, but that derived token is not forwarded.
+A shell or recipe that has already loaded `.env` has made those settings part of
+the caller's environment, so they intentionally take precedence too. On other
+platforms the helper returns an error rather than forward an unverified environment.
 
 **Server (once, by a UC admin).** Enable auth with Google as the identity
 provider, as in UC's `docs/server/auth.md`: `server.authorization=enable`,
@@ -191,10 +209,12 @@ with these properties:
   `scripts/uc-login.py token` refuses to write it to a terminal.
 - **It never sits in a command line, `.env`, or shell history.** It reaches curl
   on stdin (`-H @-`) and the Keychain through `security -i` (the prompted
-  `security -w` path silently truncates values to 128 characters).
+  `security -w` path truncates values to 128 characters without an error).
 - **The OAuth flow is hardened:** PKCE (S256), a checked `state` and `nonce`,
   and a callback listener bound to 127.0.0.1 only. The `id_token`'s audience,
   issuer, and expiry are checked before the exchange; UC verifies its signature.
+  A callback with a missing or mismatched `state` gets HTTP 400 without ending
+  the login attempt, so the valid provider redirect can still arrive.
 - **The client secret** comes from `UC_SERVER_CLIENT_SECRET` (the variable
   `bin/uc` uses) or the Keychain (`just login-secret`, prompted, not echoed).
 
@@ -222,14 +242,14 @@ Found while building and reviewing the playground, against the default UC
 image unless noted. Each row names its conformance case, so `just test-it`
 shows whether it still holds; `memory` / `unity` say which backends it hits.
 
-### Silent wrong results
+### Incorrect results
 
-These produce wrong data without an error, so they matter most.
+These return incorrect data without an error, so they matter most.
 
 | Gap | Hits | What happens | Guard here | Case |
 |---|---|---|---|---|
 | The writer matches columns by position and ignores `required` | iceberg-rust (both) | Same-typed columns in a different order swap values; a null `long` reads back as `0`, a null `string` as `""` | `conform_batch` (used by `append_batches`) rejects both; lesson 03 builds its batch on the table's Arrow schema | `invalid_batches_are_rejected_before_anything_is_committed` |
-| A stale handle commits into a recreated table | iceberg-rust (both) | `Transaction::commit` rebuilds `assert-table-uuid` from a reload by name, so after a drop + recreate the old handle's commit lands in the new table (on UC, pointing at files under the dropped table's location) | `iceberg_playground::commit` checks the UUID first. Not atomic: a recreate racing the commit is reported as an error afterwards | `transaction_commit_rejects_a_stale_handle`, `playground_commit_rejects_a_stale_handle` |
+| A stale handle commits into a recreated table | iceberg-rust (both) | `Transaction::commit` rebuilds `assert-table-uuid` from a reload by name, so after a drop + recreate the old handle's commit lands in the new table (on UC, pointing at files under the dropped table's location) | `iceberg_playground::commit` checks the UUID before commit, on the commit result, and on the final reloaded handle. Not atomic: a recreate racing the commit may already have received the write before the helper reports an error | `transaction_commit_rejects_a_stale_handle`, `playground_commit_rejects_a_stale_handle`, `playground_commit_rejects_a_recreate_before_its_reload` |
 | Scans use the snapshot's schema, not the current one | iceberg-rust (both) | Schema-only changes are invisible until the next data commit; a dropped then re-added column shows the old column's values | None; avoid re-adding a dropped column name | `readded_column_reads_as_null` |
 | Filters on a v3 `initial-default` column match nothing | iceberg-rust (both) | Old rows project the default, but `col = default` returns no rows | None | `v3_initial_default_column_is_filterable` |
 | NaN comparisons depend on pruning | iceberg-rust (both) | `fare > 100` excludes a NaN row, `fare > 100 OR id > 3` includes it | None | `nan_comparisons_are_consistent` |
@@ -239,7 +259,7 @@ These produce wrong data without an error, so they matter most.
 | Gap | Hits | Symptom | Workaround | Case |
 |---|---|---|---|---|
 | Table returned by a commit has no vended S3 credentials | iceberg-rust REST client (unity) | The next data write fails: `failed to load signing credential` | `iceberg_playground::commit` reloads the table | `committed_table_can_keep_writing` |
-| `TableCreation::format_version` is not sent | iceberg-rust REST client (unity) | Asking for v3 silently creates v2 | Table property `format-version=3` | `format_version_v3_is_honored` |
+| `TableCreation::format_version` is not sent | iceberg-rust REST client (unity) | Asking for v3 creates v2 without an error | Table property `format-version=3` | `format_version_v3_is_honored` |
 | …but that property is rejected by non-REST catalogs | iceberg-rust (memory) | `Table properties should not contain reserved properties` | `TableCreation::format_version` there; neither form works for both | `format_version_property_creates_v3` |
 | Partition spec without `spec-id` / field `field-id` | UC's Java parser (unity) | `create_table` → 400 `Cannot parse missing int: spec-id`; with auth on, also a 400 NPE on `partitionId()` | `.with_spec_id(0)` plus an `UnboundPartitionField` with `field_id(1000)` | `partition_spec_ids_are_optional` |
 | Partitioned writes | the playground (both) | `append_batches` / lesson 03 use the unpartitioned writer, so writes to partitioned tables are rejected (`DataInvalid`) | A partitioning writer (`FanoutWriter`), not in this repo yet | `unpartitioned_writer_rejects_partitioned_tables` |
@@ -249,7 +269,7 @@ These produce wrong data without an error, so they matter most.
 | Renaming into another namespace | UC (unity) | 501 | Rename within a namespace | `tables_can_move_between_namespaces` |
 | v3 `time`, `timestamp_ns`, `timestamptz_ns` | UC (unity) | 400 `Iceberg type TIME is not supported by Unity Catalog`; `variant` is accepted but not round-tripped | Other v3 types work | `v3_time_and_nanosecond_types_round_trip` |
 | No TLS for the catalog connection | iceberg-rust 0.11 (`iceberg`, `iceberg-catalog-rest`) | Every `https://` catalog URI fails: `invalid URL, scheme is not http`. Their reqwest 0.12 is built without TLS (OpenDAL's S3 client has its own) | Depend on `reqwest` 0.12 with a TLS feature; `rust/Cargo.toml` enables rustls with the OS trust store | — |
-| Metadata tables ignore projection and filters | iceberg-datafusion | `SELECT operation, snapshot_id FROM "t$snapshots"` errors; `WHERE` compares the wrong column | `table.inspect()` (lesson 05) | — |
+| Metadata tables ignore projection and filters | iceberg-datafusion | `SELECT operation, snapshot_id FROM "t$snapshots"` errors; `WHERE` uses the incorrect column | `table.inspect()` (lesson 05) | — |
 | Vended credentials are never refreshed | iceberg-rust | Long-lived `Table` handles fail once the STS token expires | Reload tables; `just rotate-creds` | — |
 
 ### Unity Catalog server behaviour
@@ -267,7 +287,7 @@ These produce wrong data without an error, so they matter most.
 Smaller ones: UC rejects table names with spaces, dots, or non-ASCII characters
 (the last with a misleading 400). Names are case-sensitive, yet columns that
 differ only in case (`Fare`, `fare`) are both accepted, and a case-insensitive
-`select("Fare")` picks one silently. Dropping a non-empty namespace returns 409,
+`select("Fare")` picks one without reporting the ambiguity. Dropping a non-empty namespace returns 409,
 which iceberg-rust surfaces as `ErrorKind::Unexpected`. A failed commit leaves
 its Parquet files behind as orphans, normal for Iceberg, and iceberg-rust 0.11
 has no orphan-file cleanup.

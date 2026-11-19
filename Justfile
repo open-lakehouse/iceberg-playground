@@ -40,6 +40,13 @@ target := if env("PLAYGROUND_TARGET", "") == "" { "local" } else { env("PLAYGROU
 # How hints name a recipe: `just login`, or `just on ecs login` under `just on ecs`.
 just_cmd := if env("PLAYGROUND_ENV_FILE", "") == "" { "just" } else { "just on " + trim_start_match(env("PLAYGROUND_ENV_FILE"), ".env.") }
 
+# Recipes call just again through this, never a bare just_executable(). Under
+# `just on <name>` it loads .env.<name> again: a nested just would otherwise
+# search for .env, and since an env file only fills variables that are unset,
+# it would add whatever .env.<name> leaves out.
+env_file := trim(env("PLAYGROUND_ENV_FILE", ""))
+just_self := quote(just_executable()) + if env_file == "" { "" } else { " --dotenv-path " + quote(absolute_path(env_file)) }
+
 # Bearer token for every recipe, including rust:: lessons and tests, in order:
 # UC_TOKEN if set; with UC_TOKEN_SOURCE=keychain, the token `just login` stored
 # for UC_URL; with UC_AUTHORIZATION=enable, the admin token the local server
@@ -51,23 +58,33 @@ export UC_TOKEN := if env("UC_TOKEN", "") != "" { env("UC_TOKEN") } else if env(
 # List all recipes (default).
 [group('meta')]
 default:
-    @{{just_executable()}} --list --list-submodules
+    @{{just_self}} --list --list-submodules
 
-# Unsets what this process loaded from .env first, so nothing local leaks into
-# the remote run (dotenv never overrides variables that are already set).
+# By the time this runs, just has loaded .env and set UC_TOKEN, and a variable
+# you set looks the same as one .env filled in. So it re-runs just with exactly
+# the environment you started it with (scripts/caller-env.py; Linux or macOS):
+# your variables, UC_TOKEN=... included, still win, and .env.<target> fills
+# in the rest. Nothing from .env reaches the run. Run it from a shell, not from
+# inside another recipe, whose environment already holds .env.
 # Run a recipe against .env.<target> instead of .env: `just on ecs test-it`.
 [group('meta')]
+[positional-arguments]
 on env_name +recipe:
     #!/usr/bin/env bash
     set -euo pipefail
-    if [ ! -f ".env.{{env_name}}" ]; then
-        template=".env.{{env_name}}.example"; [ -f "$template" ] || template=".env.ecs.example"
-        echo "No .env.{{env_name}}. Start from a template: cp $template .env.{{env_name}}" >&2
+    name="$1"; shift
+    case "$name" in
+        "" | *[!A-Za-z0-9_.-]*) echo "'$name' is not an env file name: use letters, digits, '.', '_', '-'." >&2; exit 2 ;;
+    esac
+    if [ ! -f ".env.$name" ]; then
+        template=".env.$name.example"; [ -f "$template" ] || template=".env.ecs.example"
+        echo "No .env.$name. Start from a template: cp $template .env.$name" >&2
         exit 1
     fi
-    unset UC_TOKEN $(grep -oE '^[A-Za-z_][A-Za-z0-9_]*=' .env 2>/dev/null | tr -d =)
-    export PLAYGROUND_ENV_FILE=".env.{{env_name}}"
-    exec {{just_executable()}} --dotenv-path ".env.{{env_name}}" {{recipe}}
+    # An absolute path: a relative one is resolved in each module's directory,
+    # and in rust/ just finds no .env.<name> there and loads ../.env instead.
+    exec python3 -I scripts/caller-env.py {{just_pid()}} PLAYGROUND_ENV_FILE=".env.$name" -- \
+        {{quote(just_executable())}} --dotenv-path "$PWD/.env.$name" "$@"
 
 # Create .env from .env.example if it doesn't exist yet (idempotent).
 [group('meta')]
@@ -81,10 +98,10 @@ init:
 [group('stack')]
 up: _local init
     {{compose}} up -d
-    @{{just_executable()}} _wait-uc
+    @{{just_self}} _wait-uc
     @# A fresh just process: in auth mode it can now read the server's token.
-    @{{just_executable()}} catalog-create
-    @{{just_executable()}} urls
+    @{{just_self}} catalog-create
+    @{{just_self}} urls
 
 # The default UC image is a moving pre-release tag; compose never re-pulls on its own.
 # Pull the latest images (including a new UC snapshot); `just restart` to use them.
@@ -140,7 +157,7 @@ rotate-creds: _local
     {{compose}} up -d --force-recreate --no-deps rustfs-init
     {{compose}} wait rustfs-init >/dev/null || { echo "rustfs-init failed; see: just logs rustfs-init" >&2; exit 1; }
     {{compose}} restart unitycatalog
-    @{{just_executable()}} _wait-uc
+    @{{just_self}} _wait-uc
 
 # Open psql on UC's metadata database (handy for seeing how UC stores tables).
 [group('stack')]
@@ -270,22 +287,29 @@ logout:
 
 # ---- Tests (all clients) ----------------------------------------------------
 
-# Unit tests for every client. No stack needed.
+# Unit tests for every client, plus test-scripts. No stack needed.
 [group('test')]
-test: rust::test
+test: test-scripts rust::test
+
+# They use throwaway env files and fake docker/cargo/curl/Keychain: no stack,
+# credentials, or network.
+# Tests for scripts/ and for which env file and variables recipes run with.
+[group('test')]
+test-scripts:
+    python3 -I -m unittest discover -s scripts/tests -p 'test_*.py'
 
 # Integration tests for every client against the running stack (`just up`).
 # Arguments filter and flag the test binary: `just test-it unity::concurrent`.
 [group('test')]
 test-it *args: _wait-uc
-    @{{just_executable()}} rust::test-it {{args}}
+    @{{just_self}} rust::test-it {{args}}
 
 # Format check + lints for every client.
 [group('test')]
 lint: rust::lint
 
-# Everything CI runs: lint, unit tests, then integration tests on a live stack.
+# Everything CI runs: lint, unit and SQL tests, then integration tests on a live stack.
 [group('test')]
-ci: lint test up
+ci: lint test rust::test-sql up
     @# A fresh just process, so an auth-enabled UC's token is picked up.
-    @{{just_executable()}} test-it
+    @{{just_self}} test-it

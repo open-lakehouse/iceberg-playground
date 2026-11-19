@@ -25,7 +25,9 @@ use std::sync::Arc;
 use datafusion::prelude::SessionContext;
 use iceberg::Catalog;
 use iceberg_datafusion::IcebergCatalogProvider;
-use iceberg_playground::{Config, LESSON_NAMESPACE, LESSON_TABLE, connect, lesson_table};
+use iceberg_playground::{
+    Config, LESSON_NAMESPACE, LESSON_TABLE, connect, lesson_table, sql_table_name,
+};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -40,10 +42,12 @@ async fn main() -> anyhow::Result<()> {
 
     let ctx = SessionContext::new();
     let provider = IcebergCatalogProvider::try_new(catalog).await?;
-    // Register under the UC catalog's name, so SQL reads `unity.<schema>.<table>`.
+    // Register under the UC catalog's exact name, including its case.
     ctx.register_catalog(&config.warehouse, Arc::new(provider));
 
-    let table = format!("{}.{LESSON_NAMESPACE}.{LESSON_TABLE}", config.warehouse);
+    // Quote each identifier to preserve case, punctuation, and SQL keywords.
+    // Embedded double quotes are doubled, e.g. `say "hi"` -> `"say ""hi"""`.
+    let table = sql_table_name(&config.warehouse, LESSON_NAMESPACE, LESSON_TABLE);
 
     let queries = [
         format!(

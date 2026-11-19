@@ -69,4 +69,6 @@ linker_messages = "allow"
 all = { level = "warn", priority = -1 }
 
 [dev-dependencies]
+# The conformance suite wraps a catalog to inject a drop + recreate mid-commit.
+async-trait = "0.1"
 libtest-mimic = "0.8.2"

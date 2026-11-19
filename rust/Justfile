@@ -17,6 +17,12 @@ build:
 test:
     cargo test
 
+# `rust::test` leaves these out to stay quick: DataFusion takes a while to build.
+# The SQL regression tests (library `tests::sql`), with the datafusion feature. No stack needed.
+[group('rust')]
+test-sql:
+    cargo test --features datafusion --lib tests::sql
+
 # Each test works in its own throwaway namespace and cleans up after itself.
 # Extra args go to the test binary: `just rust::test-it concurrent --nocapture`.
 # Conformance suite on the in-memory catalog and the running Unity Catalog, plus the matrix.

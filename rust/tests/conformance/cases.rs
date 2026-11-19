@@ -73,6 +73,7 @@ pub fn all() -> Vec<Case> {
             memory: gap("Transaction::commit rebuilds assert-table-uuid from a reload by name", &["landed in the recreated table"]),
             unity: gap("Transaction::commit rebuilds assert-table-uuid from a reload by name", &["landed in the recreated table"])),
         case!(playground_commit_rejects_a_stale_handle, memory: Works, unity: Works),
+        case!(playground_commit_rejects_a_recreate_before_its_reload, memory: Works, unity: Works),
         case!(concurrent_appends_lose_no_commits, memory: Works, unity: Works),
         case!(concurrent_appends_all_succeed, memory: Works, unity: Works),
         // ---- Table creation ----
@@ -709,6 +710,141 @@ async fn playground_commit_rejects_a_stale_handle(cx: Ctx) -> anyhow::Result<()>
         "nothing landed in the new table"
     );
     Ok(())
+}
+
+/// `commit` reloads the table by name after committing. If it was dropped and
+/// recreated in between, the reload is an unrelated table and must not be
+/// returned as the one just written to.
+async fn playground_commit_rejects_a_recreate_before_its_reload(cx: Ctx) -> anyhow::Result<()> {
+    let table = create_people(&cx, "reborn").await?;
+    let catalog = RecreateAfterCommit::new(cx.catalog.clone());
+    let tx = Transaction::new(&table);
+    let tx = tx
+        .update_table_properties()
+        .set("written.before.recreate".into(), "1".into())
+        .apply(tx)?;
+    let result = commit(tx, &table, &catalog).await;
+    ensure!(catalog.fired(), "the recreate was not injected");
+    let new = cx.catalog.load_table(table.identifier()).await?;
+    ensure!(new.metadata().uuid() != table.metadata().uuid());
+    match result {
+        Ok(t) if t.metadata().uuid() == new.metadata().uuid() => {
+            bail!("commit returned the recreated table as if it had committed to it")
+        }
+        Ok(_) => bail!("commit returned a table that is no longer in the catalog"),
+        Err(err) => {
+            ensure!(err.to_string().contains("dropped and recreated"), "{err:#}");
+            ensure!(
+                !new.metadata()
+                    .properties()
+                    .contains_key("written.before.recreate"),
+                "the commit landed in the recreated table"
+            );
+            Ok(())
+        }
+    }
+}
+
+/// A catalog that, once, drops and recreates a table right after committing
+/// to it: the window between `Transaction::commit` and `commit`'s reload.
+#[derive(Debug)]
+struct RecreateAfterCommit {
+    inner: Arc<dyn Catalog>,
+    fired: std::sync::atomic::AtomicBool,
+}
+
+impl RecreateAfterCommit {
+    fn new(inner: Arc<dyn Catalog>) -> Self {
+        Self {
+            inner,
+            fired: Default::default(),
+        }
+    }
+
+    fn fired(&self) -> bool {
+        self.fired.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl Catalog for RecreateAfterCommit {
+    async fn update_table(&self, commit: iceberg::TableCommit) -> iceberg::Result<Table> {
+        let committed = self.inner.update_table(commit).await?;
+        if !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let ident = committed.identifier();
+            self.inner.drop_table(ident).await?;
+            let schema = committed.metadata().current_schema().as_ref().clone();
+            let creation = creation(ident.name(), schema);
+            self.inner.create_table(ident.namespace(), creation).await?;
+        }
+        Ok(committed)
+    }
+
+    // Everything else passes straight through.
+    async fn list_namespaces(
+        &self,
+        parent: Option<&NamespaceIdent>,
+    ) -> iceberg::Result<Vec<NamespaceIdent>> {
+        self.inner.list_namespaces(parent).await
+    }
+    async fn create_namespace(
+        &self,
+        namespace: &NamespaceIdent,
+        properties: HashMap<String, String>,
+    ) -> iceberg::Result<iceberg::Namespace> {
+        self.inner.create_namespace(namespace, properties).await
+    }
+    async fn get_namespace(
+        &self,
+        namespace: &NamespaceIdent,
+    ) -> iceberg::Result<iceberg::Namespace> {
+        self.inner.get_namespace(namespace).await
+    }
+    async fn namespace_exists(&self, namespace: &NamespaceIdent) -> iceberg::Result<bool> {
+        self.inner.namespace_exists(namespace).await
+    }
+    async fn update_namespace(
+        &self,
+        namespace: &NamespaceIdent,
+        properties: HashMap<String, String>,
+    ) -> iceberg::Result<()> {
+        self.inner.update_namespace(namespace, properties).await
+    }
+    async fn drop_namespace(&self, namespace: &NamespaceIdent) -> iceberg::Result<()> {
+        self.inner.drop_namespace(namespace).await
+    }
+    async fn list_tables(&self, namespace: &NamespaceIdent) -> iceberg::Result<Vec<TableIdent>> {
+        self.inner.list_tables(namespace).await
+    }
+    async fn create_table(
+        &self,
+        namespace: &NamespaceIdent,
+        creation: TableCreation,
+    ) -> iceberg::Result<Table> {
+        self.inner.create_table(namespace, creation).await
+    }
+    async fn load_table(&self, table: &TableIdent) -> iceberg::Result<Table> {
+        self.inner.load_table(table).await
+    }
+    async fn drop_table(&self, table: &TableIdent) -> iceberg::Result<()> {
+        self.inner.drop_table(table).await
+    }
+    async fn purge_table(&self, table: &TableIdent) -> iceberg::Result<()> {
+        self.inner.purge_table(table).await
+    }
+    async fn table_exists(&self, table: &TableIdent) -> iceberg::Result<bool> {
+        self.inner.table_exists(table).await
+    }
+    async fn rename_table(&self, src: &TableIdent, dest: &TableIdent) -> iceberg::Result<()> {
+        self.inner.rename_table(src, dest).await
+    }
+    async fn register_table(
+        &self,
+        table: &TableIdent,
+        metadata_location: String,
+    ) -> iceberg::Result<Table> {
+        self.inner.register_table(table, metadata_location).await
+    }
 }
 
 /// Whatever the writers are told, the table holds exactly the commits that

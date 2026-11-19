@@ -2538,6 +2538,7 @@ dependencies = [
  "arrow-array",
  "arrow-cast",
  "arrow-schema",
+ "async-trait",
  "datafusion",
  "dotenvy",
  "futures",

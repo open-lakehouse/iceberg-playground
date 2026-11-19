@@ -402,7 +402,13 @@ pub async fn append_batches(
 /// * **The committed table has no vended credentials.** The REST catalog builds
 ///   it without the per-table `config` from `loadTable`, so writing more data
 ///   files with it fails ("failed to load signing credential"). Reloading gets
-///   a fresh vend.
+///   a fresh vend. The reload is by name too, so its UUID is checked as well:
+///   a recreate after the commit but before the reload is an error, not a
+///   handle to an unrelated table.
+///
+/// Every check is a separate request, so none of this is atomic: a drop and
+/// recreate can still slip in after the final reload. What it guarantees is
+/// that the table returned is the one `base` was loaded from, or an error.
 pub async fn commit(tx: Transaction, base: &Table, catalog: &dyn Catalog) -> anyhow::Result<Table> {
     let ident = base.identifier();
     let expected = base.metadata().uuid();
@@ -419,7 +425,26 @@ pub async fn commit(tx: Transaction, base: &Table, catalog: &dyn Catalog) -> any
          (uuid {}) with data files under the old table's location",
         committed.metadata().uuid()
     );
-    Ok(catalog.load_table(ident).await?)
+    let reloaded = catalog.load_table(ident).await?;
+    ensure!(
+        reloaded.metadata().uuid() == expected,
+        "{ident} was dropped and recreated right after the commit, which landed in \
+         the dropped table (uuid {expected}, now {}); reload it and rewrite the data",
+        reloaded.metadata().uuid()
+    );
+    Ok(reloaded)
+}
+
+/// A fully qualified SQL table name, preserving each identifier exactly.
+/// Quote the catalog, namespace, and table separately, not the joined path.
+pub fn sql_table_name(catalog: &str, namespace: &str, table: &str) -> String {
+    [catalog, namespace, table].map(sql_ident).join(".")
+}
+
+/// Quote one SQL identifier, doubling embedded double quotes.
+/// This preserves case and handles spaces, punctuation, and SQL keywords.
+pub fn sql_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 #[cfg(test)]
@@ -768,5 +793,128 @@ mod tests {
         let other: iceberg::Result<()> = Err(iceberg::Error::new(ErrorKind::Unexpected, "401"));
         let err = hint_on(other, ErrorKind::TableNotFound, "run lesson 02").unwrap_err();
         assert!(!err.to_string().contains("lesson"));
+    }
+
+    #[test]
+    fn sql_identifiers_preserve_names_and_escape_quotes() {
+        assert_eq!(
+            sql_table_name("unity", LESSON_NAMESPACE, LESSON_TABLE),
+            r#""unity"."iceberg_rust"."rides""#
+        );
+        assert_eq!(
+            sql_table_name("Sales-EU", "Mixed Case", r#"say "hi""#),
+            r#""Sales-EU"."Mixed Case"."say ""hi""""#
+        );
+        assert_eq!(sql_ident("table"), r#""table""#);
+        assert_eq!(sql_ident("2024_archive"), r#""2024_archive""#);
+        assert_eq!(sql_ident("_tmp2"), r#""_tmp2""#);
+    }
+
+    /// Lesson 06 registers the configured warehouse under its exact name, then
+    /// formats it into SQL. DataFusion must resolve whatever UC catalog name
+    /// `UC_ICEBERG_CATALOG` holds, on an in-memory catalog (no stack needed).
+    #[cfg(feature = "datafusion")]
+    mod sql {
+        use std::sync::Arc;
+
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::Int64Type;
+        use datafusion::prelude::SessionContext;
+        use iceberg::TableCreation;
+        use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+        use iceberg_datafusion::IcebergCatalogProvider;
+
+        use super::*;
+
+        async fn count(ctx: &SessionContext, sql: &str) -> anyhow::Result<i64> {
+            let batches = ctx.sql(sql).await?.collect().await?;
+            Ok(batches[0].column(0).as_primitive::<Int64Type>().value(0))
+        }
+
+        /// An in-memory catalog holding an empty `iceberg_rust.rides` (one
+        /// `ride_id` column), as a DataFusion catalog.
+        async fn rides_provider() -> anyhow::Result<Arc<IcebergCatalogProvider>> {
+            let catalog = MemoryCatalogBuilder::default()
+                .load(
+                    "memory",
+                    HashMap::from([(
+                        MEMORY_CATALOG_WAREHOUSE.to_string(),
+                        "memory://warehouse".to_string(),
+                    )]),
+                )
+                .await?;
+            catalog
+                .create_namespace(&lesson_namespace(), HashMap::new())
+                .await?;
+            let schema = Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "ride_id", Type::Primitive(PrimitiveType::Long))
+                        .into(),
+                ])
+                .build()?;
+            let creation = TableCreation::builder()
+                .name(LESSON_TABLE.to_string())
+                .schema(schema)
+                .build();
+            catalog.create_table(&lesson_namespace(), creation).await?;
+            Ok(Arc::new(
+                IcebergCatalogProvider::try_new(Arc::new(catalog)).await?,
+            ))
+        }
+
+        #[tokio::test]
+        async fn awkward_warehouse_names_resolve_in_sql() -> anyhow::Result<()> {
+            let provider = rides_provider().await?;
+            let names = [
+                "unity",
+                "Unity",
+                "sales-eu",
+                "Sales EU",
+                r#"say "hi""#,
+                "2024_archive",
+                "select",
+                "from",
+                "table",
+                "values",
+                "default",
+                "user",
+                "café",
+            ];
+            for (inserted, name) in (1..).zip(names) {
+                let ctx = SessionContext::new();
+                ctx.register_catalog(name, provider.clone());
+                let table = sql_table_name(name, LESSON_NAMESPACE, LESSON_TABLE);
+                ctx.sql(&format!("INSERT INTO {table} VALUES ({inserted})"))
+                    .await?
+                    .collect()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{name:?} as {table}: {e}"))?;
+                let rows = count(&ctx, &format!("SELECT count(*) FROM {table}")).await?;
+                assert_eq!(rows, inserted, "{name:?} as {table}");
+            }
+            Ok(())
+        }
+
+        /// The bug quoting fixes: written bare, these names don't resolve.
+        #[tokio::test]
+        async fn bare_names_do_not_resolve() -> anyhow::Result<()> {
+            let provider = rides_provider().await?;
+            for name in [
+                "Unity",
+                "sales-eu",
+                "Sales EU",
+                r#"say "hi""#,
+                "2024_archive",
+                "table",
+            ] {
+                let ctx = SessionContext::new();
+                ctx.register_catalog(name, provider.clone());
+                let quoted = sql_table_name(name, LESSON_NAMESPACE, LESSON_TABLE);
+                count(&ctx, &format!("SELECT count(*) FROM {quoted}")).await?;
+                let bare = format!("SELECT count(*) FROM {name}.{LESSON_NAMESPACE}.{LESSON_TABLE}");
+                assert!(count(&ctx, &bare).await.is_err(), "{bare} resolved");
+            }
+            Ok(())
+        }
     }
 }

@@ -163,7 +163,12 @@ def post_form(url: str, form: dict, headers: dict | None = None) -> dict:
 
 
 class Callback(http.server.BaseHTTPRequestHandler):
-    """Receives the provider's redirect once, then the server shuts down."""
+    """Receives the provider's redirect once, then the server shuts down.
+
+    Any other local request (a stray or forged one) is refused with an error
+    page and changes nothing: it must not set `result` or `done`, or anything
+    that can reach 127.0.0.1 could cancel the login before the real redirect.
+    """
 
     expected_state = ""
     result: dict = {}
@@ -172,13 +177,17 @@ class Callback(http.server.BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802 (http.server API)
         query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
         get = lambda k: (query.get(k) or [""])[0]  # noqa: E731
-        if not get("state") and not get("error"):
+        if not (get("state") or get("error") or get("code")):
             self._reply(404, "Not the sign-in callback.")
             return
+        if Callback.done.is_set():
+            self._reply(409, "This sign-in was already handled. You can close this tab.")
+            return
         if not hmac.compare_digest(get("state"), self.expected_state):
-            Callback.result = {"error": "state mismatch: ignoring a response this login did not start"}
-            self._reply(400, f"Sign-in failed: unexpected state. Close this tab and run `{just('login')}` again.")
-        elif get("error"):
+            # Not ours: refuse, but keep waiting for the real redirect.
+            self._reply(400, "Ignored a response this login did not start. If you signed in, wait a moment.")
+            return
+        if get("error"):
             Callback.result = {"error": f"{get('error')}: {get('error_description')}"}
             self._reply(400, f"Sign-in failed: {get('error')}. You can close this tab.")
         else:
