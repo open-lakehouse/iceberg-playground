@@ -1,10 +1,12 @@
 # iceberg-playground
 
-A local environment for learning Apache Iceberg clients against a real Iceberg
-REST catalog: **iceberg-rust** today, with iceberg-go and Java Iceberg to follow.
+A local environment for learning Apache Iceberg. It walks through how to use real clients 
+using the actual Iceberg REST Catalog (IRC): 
 
-- The catalog is **Unity Catalog**, which serves native Iceberg tables over the
-  Iceberg REST protocol. The default image is the `newfrontdocker` 0.8.0
+Supports **iceberg-rust** today, with iceberg-go and Java Iceberg to follow.
+
+- The catalog implementation here is [**Unity Catalog**](https://unitycatalog.io), which serves
+  native Iceberg tables over the Iceberg REST protocol. The default uses the `newfrontdocker` 0.8.0
   pre-release snapshot; `UC_IMAGE` in `.env` selects another build, such as the
   pinned 0.7.0 release. Table data lives on **RustFS** (S3-compatible) and
   catalog metadata in **Postgres**, all via docker compose.
