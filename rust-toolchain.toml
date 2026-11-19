@@ -1,0 +1,6 @@
+# Current stable Rust for development. Keep rust/Cargo.toml's rust-version as
+# the minimum supported compiler; update this pin when validating a new release.
+[toolchain]
+channel = "1.100.0"
+profile = "minimal"
+components = ["clippy", "rustfmt", "rust-src", "rust-analyzer"]
