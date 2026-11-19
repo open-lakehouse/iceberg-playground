@@ -27,9 +27,16 @@ checkout of *this* repo, give it its own `COMPOSE_PROJECT_NAME` and ports in its
 ## Quickstart
 
 Requires docker (with compose), `just` ≥ 1.31 (for modules), `curl`, `jq`,
-and Rust ≥ 1.95.
+and Rust installed through [rustup](https://rustup.rs/).
+
+The checkout selects **Rust 1.100.0** in `rust-toolchain.toml`, including clippy,
+rustfmt, Rust sources, and rust-analyzer. With rustup, the first `cargo` or
+`rustc` command installs that toolchain if needed. The crate's minimum supported
+Rust version remains **1.95**, and its edition remains **2024**; neither is the
+development toolchain pin.
 
 ```bash
+rustc --version       # confirm the pinned Rust 1.100.0 toolchain
 just up               # start UC + RustFS + Postgres, create the `unity` catalog
 just rust::lesson 01  # connect and list namespaces
 just rust::lessons    # run every lesson end to end, from a fresh table

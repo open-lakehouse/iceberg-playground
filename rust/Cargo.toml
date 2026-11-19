@@ -2,7 +2,8 @@
 name = "iceberg-playground"
 version = "0.1.0"
 edition = "2024"
-# iceberg 0.11's MSRV.
+# Minimum supported compiler (iceberg 0.11's MSRV). The development toolchain
+# is selected separately by the repo-root rust-toolchain.toml.
 rust-version = "1.95"
 description = "Getting started with iceberg-rust against a local Unity Catalog Iceberg REST catalog"
 license = "Apache-2.0"
