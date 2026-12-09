@@ -31,7 +31,6 @@ rustfs_api_port := if env("RUSTFS_API_PORT", "") == "" { "9100" } else { env("RU
 rustfs_console_port := if env("RUSTFS_CONSOLE_PORT", "") == "" { "9101" } else { env("RUSTFS_CONSOLE_PORT") }
 
 compose := "docker compose"
-uc_conf := "/home/unitycatalog/etc/conf"
 
 # `local` (the compose stack) or a remote deployment's name, set by its env
 # file (PLAYGROUND_TARGET=ecs in .env.ecs). Stack recipes only run locally.
@@ -49,9 +48,9 @@ just_self := quote(just_executable()) + if env_file == "" { "" } else { " --dote
 
 # Bearer token for every recipe, including rust:: lessons and tests, in order:
 # UC_TOKEN if set; with UC_TOKEN_SOURCE=keychain, the token `just login` stored
-# for UC_URL; with UC_AUTHORIZATION=enable, the admin token the local server
-# self-signed. Empty if none is available yet.
-export UC_TOKEN := if env("UC_TOKEN", "") != "" { env("UC_TOKEN") } else if env("UC_TOKEN_SOURCE", "") == "keychain" { `python3 -I scripts/uc-login.py token 2>/dev/null || true` } else if env("UC_AUTHORIZATION", "disable") == "enable" { `docker compose exec -T unitycatalog cat /home/unitycatalog/etc/conf/token.txt 2>/dev/null | tr -d '[:space:]' || true` } else { "" }
+# for UC_URL; with UC_AUTHORIZATION=enable, an admin token signed with the local
+# server's key (bin/uc-admin-token). Empty if none is available yet.
+export UC_TOKEN := if env("UC_TOKEN", "") != "" { env("UC_TOKEN") } else if env("UC_TOKEN_SOURCE", "") == "keychain" { `python3 -I scripts/uc-login.py token 2>/dev/null || true` } else if env("UC_AUTHORIZATION", "disable") == "enable" { `docker compose exec -T unitycatalog ./bin/uc-admin-token 2>/dev/null | tr -d '[:space:]' || true` } else { "" }
 
 # ---- Meta -------------------------------------------------------------------
 
@@ -94,16 +93,18 @@ init:
 
 # ---- Stack lifecycle --------------------------------------------------------
 
-# Start the stack (detached), wait for UC, and create the warehouse catalog.
+# Start the stack (detached), wait for UC and its storage, and create the warehouse catalog.
 [group('stack')]
 up: _local init
     {{compose}} up -d
     @{{just_self}} _wait-uc
+    @{{just_self}} _wait-storage
     @# A fresh just process: in auth mode it can now read the server's token.
     @{{just_self}} catalog-create
     @{{just_self}} urls
 
-# The default UC image is a moving pre-release tag; compose never re-pulls on its own.
+# The default images are pinned, but a UC_IMAGE such as a -SNAPSHOT tag moves, and
+# compose never re-pulls on its own.
 # Pull the latest images (including a new UC snapshot); `just restart` to use them.
 [group('stack')]
 pull: _local
@@ -145,31 +146,20 @@ urls:
     @test "{{target}}" = local || exit 0; echo "RustFS S3 API           http://localhost:{{rustfs_api_port}}"
     @test "{{target}}" = local || exit 0; echo "RustFS console          http://localhost:{{rustfs_console_port}}   (${RUSTFS_ACCESS_KEY:-rustfsadmin} / ${RUSTFS_SECRET_KEY:-rustfsadmin})"
 
-# Run this when things fail STS_DURATION_SECONDS (12h default) after `just up`:
-# clients get S3 403s, and UC's own S3 writes (new tables' metadata.json) fail
-# too. It re-mints the STS credential UC vends and uses, then restarts UC. Data
-# is kept.
-# Re-mint the expiring S3 credential and reload Unity Catalog.
-[group('stack')]
-rotate-creds: _local
-    @test -n "$({{compose}} ps -q --status running rustfs)" \
-        || { echo "The stack is not running; \`just up\` mints fresh credentials anyway." >&2; exit 1; }
-    {{compose}} up -d --force-recreate --no-deps rustfs-init
-    {{compose}} wait rustfs-init >/dev/null || { echo "rustfs-init failed; see: just logs rustfs-init" >&2; exit 1; }
-    {{compose}} restart unitycatalog
-    @{{just_self}} _wait-uc
-
 # Open psql on UC's metadata database (handy for seeing how UC stores tables).
 [group('stack')]
 psql: _local
     {{compose}} exec postgres psql -U uc_default_user -d ucdb
 
-# The token is metastore OWNER and never expires. The recipes and the Rust
-# client already use it automatically when UC_AUTHORIZATION=enable.
-# Print the admin token UC self-signs at startup.
+# The token is metastore OWNER and never expires; it stays valid until the
+# server's signing key changes (`just clean`). Since 0.8 the server keeps no
+# token file: bin/uc-admin-token signs a new one with the server's key. The
+# recipes and the Rust client already use one automatically when
+# UC_AUTHORIZATION=enable.
+# Print an admin token for the local UC.
 [group('stack')]
 token: _local
-    @{{compose}} exec -T unitycatalog cat {{uc_conf}}/token.txt | tr -d '[:space:]'; echo
+    @{{compose}} exec -T unitycatalog ./bin/uc-admin-token | tr -d '[:space:]'; echo
 
 # Stack recipes manage the local compose project; refuse them for a remote target.
 _local:
@@ -191,6 +181,12 @@ _wait-uc:
     echo
     echo "Unity Catalog did not come up in time. Check: just logs unitycatalog" >&2
     exit 1
+
+# Block until storage-init has registered RustFS with UC: the storage credential
+# and external location every vend and every new table's metadata.json need.
+_wait-storage:
+    @{{compose}} wait storage-init >/dev/null \
+        || { echo "storage-init could not register RustFS with Unity Catalog. Check: just logs storage-init" >&2; exit 1; }
 
 # ---- Unity Catalog admin (UC REST API, not Iceberg REST) --------------------
 
