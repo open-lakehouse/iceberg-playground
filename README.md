@@ -65,18 +65,83 @@ Each lesson is a small, commented program. They build on one table,
 | 06 SQL | `just rust::lesson 06` | DataFusion over the catalog: `SELECT`, `INSERT INTO`, quoted identifiers that preserve configured names (first build is slow) |
 
 You can also run them directly: `cd rust && cargo run --example 03_append`. The
-crate reads the repo-root `.env` itself, so `just` isn't required.
+crate reads the repo-root `.env` itself, so `just` isn't required. To see every
+request a lesson makes, run it under [`just wire-log`](#watching-the-wire-just-wire-log).
 
 Lesson 06 quotes the catalog, namespace, and table as separate SQL identifiers.
 Mixed-case names, hyphens, keywords, and embedded double quotes therefore retain
 their configured meaning; the default table is written as
 `"unity"."iceberg_rust"."rides"`.
 
+## Watching the wire (`just wire-log`)
+
+Every lesson is a conversation with two servers: Iceberg REST calls to Unity
+Catalog, and S3 calls to RustFS made with the credentials UC vends.
+`just wire-log` puts a logging proxy in front of each (`scripts/wire-log.py`,
+standard library only) and runs a recipe through them:
+
+```bash
+just wire-log rust::lesson 03    # one lesson, with every request it makes
+just wire-log rust::lessons      # any recipe works: all the lessons, test-it, ...
+just wire-log                    # no recipe: serve until Ctrl-C, for a client in another terminal
+```
+
+```
+ iceberg-rust ──Iceberg REST──▶ wire-log :18181 ──▶ unitycatalog :8181
+        │
+        └──────S3──────────────▶ wire-log :19100 ──▶ rustfs :9100
+```
+
+The recipe runs with `UC_URL`, `ICEBERG_REST_URI`, and `S3_ENDPOINT_URL`
+pointing at the proxies, and each request prints one line as its response comes
+back, in order with the lesson's own output. Lesson 03, for example, writes the
+Parquet file, the manifest, and the manifest list straight to RustFS, then
+commits with one `POST` whose requirements and updates the line lists (paths
+shortened here):
+
+```
+[rest] GET    200 /v1/catalogs/unity/namespaces/iceberg_rust/tables/rides  vended credentials, expire 00:28:18
+Arrow schema derived from Iceberg (note the field IDs):
+  …
+[s3]   PUT    200 /uc-warehouse/__unitystorage/tables/fdc4c54c-…/data/lesson03-01a2676f-…-00000.parquet  2,756 B up
+
+wrote 1 data file(s):
+  s3://uc-warehouse/__unitystorage/tables/fdc4c54c-…/data/lesson03-01a2676f-…-00000.parquet (5 rows, 2756 bytes)
+[rest] GET    200 /v1/catalogs/unity/namespaces/iceberg_rust/tables/rides  vended credentials, expire 00:28:18
+[s3]   PUT    200 /uc-warehouse/__unitystorage/tables/fdc4c54c-…/metadata/01a2676f-…-m0.avro  3,981 B up
+[s3]   PUT    200 /uc-warehouse/__unitystorage/tables/fdc4c54c-…/metadata/snap-4506652442444410843-0-01a2676f-….avro  1,633 B up
+[rest] POST   200 /v1/catalogs/unity/namespaces/iceberg_rust/tables/rides  requires assert-table-uuid, assert-ref-snapshot-id; updates add-snapshot, set-snapshot-ref; vended credentials, expire 00:28:18
+
+committed snapshot 4506652442444410843
+```
+
+Each request is also appended to `wire-log/requests.jsonl` (git-ignored) as one
+JSON object, with the REST bodies in full: `jq 'select(.request.updates?) |
+.request' wire-log/requests.jsonl` prints every commit. A failed request shows
+the server's error type and message in both places.
+
+What the proxies keep, and what they never keep:
+
+- **Iceberg REST:** method, path, status, duration, the `User-Agent` and
+  `X-Iceberg-Access-Delegation` headers, and JSON or form bodies with every
+  credential value replaced by `<redacted>`: the vended session
+  (`s3.access-key-id`, `s3.secret-access-key`, `s3.session-token`), OAuth tokens
+  and client secrets, and any other key named like a secret. The bearer token is
+  forwarded, never logged.
+- **S3:** method, path, status, duration, `Range`, byte counts, and an error's
+  code and message. Never bodies or other headers, so no table data and no
+  signatures.
+
+Traffic passes through unchanged. In particular, the `Host` header is forwarded
+as the client sent it, so SigV4 signatures, which cover the host, still verify.
+The proxies speak plain HTTP on 127.0.0.1, for the local stack only.
+`WIRE_LOG_REST_PORT` and `WIRE_LOG_S3_PORT` move them off 18181 and 19100.
+
 ## Tests
 
 | Recipe | Needs the stack | Runs |
 |---|---|---|
-| `just test` | no | Python recipe-dispatch and OAuth callback regressions, Rust unit tests, doctests, and the conformance suite on iceberg-rust's in-memory catalog; compiles lessons 01–05 (06 is compiled by `just lint`) |
+| `just test` | no | Python recipe-dispatch, OAuth callback, and wire-log proxy regressions, Rust unit tests, doctests, and the conformance suite on iceberg-rust's in-memory catalog; compiles lessons 01–05 (06 is compiled by `just lint`) |
 | `just test-it` | yes | the conformance suite on the in-memory catalog **and** Unity Catalog, then a side-by-side matrix |
 | `just rust::test-sql` | no | DataFusion SELECT/INSERT regressions for quoted catalog identifiers, including mixed case, punctuation, keywords, and embedded quotes |
 | `just lint` | no | `cargo fmt --check` + clippy, all targets and features, `-D warnings` |
@@ -172,7 +237,9 @@ view of the same objects), `just psql` (UC's metadata DB), and the RustFS
 console at http://localhost:9101 to browse the actual Parquet and metadata
 files. `just logs unitycatalog` shows the server log, but UC does not log its
 Iceberg REST endpoint's 4xx/5xx responses, and iceberg-rust drops 500 response
-bodies: to see why a request failed, replay it with `curl`.
+bodies: to see why a request failed, run it under
+[`just wire-log`](#watching-the-wire-just-wire-log), which shows each error
+response, or replay it with `curl`.
 
 ## A remote Unity Catalog with sign-in (e.g. ECS)
 
@@ -263,6 +330,7 @@ etc/conf/             UC server config templates (rendered by rustfs-init)
 etc/rustfs/           bootstrap: bucket, config render, credential encryption key
 etc/unitycatalog/     server start (encryption key) and storage-init (credential + external location)
 Justfile              stack lifecycle, UC admin, cross-language test entry points
+scripts/              uc-login.py (`just login`), caller-env.py (`just on`), wire-log.py (`just wire-log`), tests/
 rust/                 iceberg-rust crate: src/lib.rs (connection plumbing),
                       examples/ (lessons), tests/conformance/ (memory vs UC), Justfile (rust::)
 ```
