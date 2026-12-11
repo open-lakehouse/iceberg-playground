@@ -6,12 +6,13 @@ using the actual Iceberg REST Catalog (IRC):
 Supports **iceberg-rust** today, with iceberg-go and Java Iceberg to follow.
 
 - The catalog implementation here is [**Unity Catalog**](https://unitycatalog.io), which serves
-  native Iceberg tables over the Iceberg REST protocol. The default uses the `newfrontdocker` 0.8.0
-  pre-release snapshot; `UC_IMAGE` in `.env` selects another build, such as the
-  pinned 0.7.0 release. Table data lives on **RustFS** (S3-compatible) and
-  catalog metadata in **Postgres**, all via docker compose.
-- The clients run on your host. UC vends short-lived S3 credentials per table,
-  so clients only need to know where the catalog and the object store are.
+  native Iceberg tables over the Iceberg REST protocol. The default image is the official
+  `unitycatalog/unitycatalog` 0.8.0 release; `UC_IMAGE` in `.env` selects another 0.8+ build.
+  Table data lives on **RustFS** (S3-compatible) and catalog metadata in **Postgres**, all via
+  docker compose.
+- The clients run on your host. For each table, UC asks RustFS for a short-lived
+  session that only reaches the table's files and vends it, so clients only need
+  to know where the catalog and the object store are.
 - Experimental. Format v3 already works with iceberg-rust (see
   [Known gaps](#known-gaps)); v4 will follow as clients support it.
 
@@ -104,7 +105,7 @@ when `UC_IMAGE` points at a newer UC build or iceberg-rust is bumped:
   concurrent_appends_all_succeed       ok       ok      <- FAIL on UC 0.7.0
 ```
 
-To compare UC builds, set `UC_IMAGE`, then `just clean && just up && just test-it`.
+To compare UC builds (0.8.0 or later), set `UC_IMAGE`, then `just clean && just up && just test-it`.
 `CONFORMANCE_VERBOSE=1` prints why each gap failed. Filter with
 `just rust::test-it unity::concurrent` (one filter at a time). Each Unity Catalog
 case runs in its own `it_<uuid>` namespace, which is dropped afterwards even on
@@ -125,16 +126,43 @@ endpoints. Notable settings:
 - `UC_AUTHORIZATION=enable`: every request needs a bearer token. `just restart`
   applies it, but objects created while auth was off become unwritable (see
   [Known gaps](#known-gaps)), so prefer a fresh `just clean && just up`. If
-  `UC_TOKEN` is blank, `just` recipes (lessons and tests included) use the admin
-  token the server self-signed (`just token`). Bare `cargo run` needs `UC_TOKEN`.
+  `UC_TOKEN` is blank, `just` recipes (lessons and tests included) use an admin
+  token signed with the server's key (`just token`, which runs
+  `bin/uc-admin-token`). Bare `cargo run` needs `UC_TOKEN`. With auth on, UC 0.8
+  warns that signing with the key it generated in `etc/conf` is deprecated
+  (`server.token-signing-private-key-file`); that is fine for this local stack.
 - `UC_URL` / `ICEBERG_REST_URI` / `S3_ENDPOINT_URL`: point clients somewhere else.
-  An empty `S3_ENDPOINT_URL=` means real AWS S3.
+  An empty `S3_ENDPOINT_URL=` means no override: the endpoint the catalog vends,
+  else AWS S3.
 
-UC vends an STS credential that RustFS issues for 12 hours, and it uses the
-same credential for its own S3 writes (each new table's first `metadata.json`).
-About 12h after `just up`, client reads and writes get S3 403s, and table
-creation fails on the server side as well. Run `just rotate-creds` to fix both.
-`just up` on a running stack does not refresh the credential.
+### How the stack reaches storage
+
+Unity Catalog 0.8 reaches S3-compatible storage through two catalog objects,
+which `storage-init` registers on every `just up`
+(`etc/unitycatalog/storage-init.sh`):
+
+- the storage credential `rustfs` (`s3_compatible_access_key`): RustFS's keys,
+  the secret encrypted in Postgres with `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY`
+  (generated into the stack's config volume unless `.env` sets it), plus a role
+  ARN, which turns STS on;
+- the external location `rustfs_warehouse`: `s3://uc-warehouse` on
+  `http://rustfs:9000`, path-style.
+
+For every `loadTable` and `createTable`, UC calls AssumeRole on RustFS and vends
+a session that expires after an hour and only reaches that table's files, next
+to the location's `s3.endpoint`, `s3.path-style-access` and `client.region`. The
+vended endpoint only resolves inside the compose network, so the clients replace
+it with `S3_ENDPOINT_URL` (`http://localhost:9100` by default). The server uses
+the same credential for its own S3 IO, such as each new table's first
+`metadata.json`. To see which keys a client gets (without their values):
+
+```sh
+curl -s localhost:8181/api/2.1/unity-catalog/iceberg/v1/catalogs/unity/namespaces/iceberg_rust/tables/rides | jq '.config | keys'
+```
+
+Since 0.8 the server no longer creates or migrates its Postgres schema itself:
+`just up` runs `bin/start-uc-server --upgrade-schema` first (the
+`upgrade-schema` service), which does nothing once the schema is current.
 
 Published ports bind to 127.0.0.1 only. Auth is off by default and RustFS runs
 with root dev credentials, so don't expose them.
@@ -230,9 +258,10 @@ The local stack can use a real identity provider too: set `UC_AUTHORIZATION=enab
 ## Layout
 
 ```
-docker-compose.yaml   Unity Catalog (UC_IMAGE) + RustFS + rustfs-init + Postgres
+docker-compose.yaml   Unity Catalog (UC_IMAGE) + upgrade-schema + storage-init, RustFS + rustfs-init, Postgres
 etc/conf/             UC server config templates (rendered by rustfs-init)
-etc/rustfs/           bootstrap: bucket, STS credential, config render
+etc/rustfs/           bootstrap: bucket, config render, credential encryption key
+etc/unitycatalog/     server start (encryption key) and storage-init (credential + external location)
 Justfile              stack lifecycle, UC admin, cross-language test entry points
 rust/                 iceberg-rust crate: src/lib.rs (connection plumbing),
                       examples/ (lessons), tests/conformance/ (memory vs UC), Justfile (rust::)
@@ -272,19 +301,19 @@ These return incorrect data without an error, so they matter most.
 | v3 `time`, `timestamp_ns`, `timestamptz_ns` | UC (unity) | 400 `Iceberg type TIME is not supported by Unity Catalog`; `variant` is accepted but not round-tripped | Other v3 types work | `v3_time_and_nanosecond_types_round_trip` |
 | No TLS for the catalog connection | iceberg-rust 0.11 (`iceberg`, `iceberg-catalog-rest`) | Every `https://` catalog URI fails: `invalid URL, scheme is not http`. Their reqwest 0.12 is built without TLS (OpenDAL's S3 client has its own) | Depend on `reqwest` 0.12 with a TLS feature; `rust/Cargo.toml` enables rustls with the OS trust store | — |
 | Metadata tables ignore projection and filters | iceberg-datafusion | `SELECT operation, snapshot_id FROM "t$snapshots"` errors; `WHERE` uses the incorrect column | `table.inspect()` (lesson 05) | — |
-| Vended credentials are never refreshed | iceberg-rust | Long-lived `Table` handles fail once the STS token expires | Reload tables; `just rotate-creds` | — |
+| Vended credentials are never refreshed | iceberg-rust | Long-lived `Table` handles fail once the vended session expires (after an hour); iceberg-rust ignores the `client.refresh-credentials-endpoint` UC returns | Reload tables | — |
 
 ### Unity Catalog server behaviour
 
 | Behaviour | Builds | Effect |
 |---|---|---|
-| Racing commits get 500 `ServiceFailureException` (a Hibernate optimistic-lock failure, DAO names in the message) instead of 409 | 0.7.0; fixed in the 0.8.0 snapshot (12/12 clean runs) | Concurrent writers fail with "commit state unknown" instead of retrying; the loser is rolled back, so no data is lost. `concurrent_appends_all_succeed` fails on 0.7.0, while `concurrent_appends_lose_no_commits` holds on both |
-| Client errors come back as 5xx: an unknown commit update action → 500, a v3-only type on a v2 table → 500 | 0.7.0 and 0.8.0 snapshot | iceberg-rust reports them as server faults ("commit state unknown" for commits) |
-| Storage-cleanup tasks queue but are never picked up | 0.7.0 and 0.8.0 snapshot | Dropped and purged tables' files stay in RustFS until `just clean` |
+| Racing commits get 500 `ServiceFailureException` (a Hibernate optimistic-lock failure, DAO names in the message) instead of 409 | 0.7.0; fixed since the 0.8.0 snapshot (12/12 clean runs) | Concurrent writers fail with "commit state unknown" instead of retrying; the loser is rolled back, so no data is lost. `concurrent_appends_all_succeed` fails on 0.7.0, while `concurrent_appends_lose_no_commits` holds on both |
+| A commit with an unknown update action gets 500 `ServiceFailureException` instead of 400 | 0.7.0 through 0.8.0 (a v3-only type on a v2 table also got 500 before 0.8.0, which answers 400) | iceberg-rust reports it as a server fault ("commit state unknown") |
+| Storage cleanup handles one task per poll | 0.8.0 (0.7.0 and the 0.8.0 snapshot never picked tasks up) | Purged tables' files do get deleted, but with the default `poll-interval` (one minute) the ~20 tables a test run drops take about 20 minutes to leave RustFS |
 | Objects created with auth off have no owner | 0.7.0 (not re-checked on 0.8.0) | After enabling auth nobody, admin included, may write them; catalog grants don't inherit downward |
-| With auth on, a request to a route UC does not serve (e.g. `register_table`'s) gets 500 `Couldn't unwrap service.` instead of 404 | 0.8.0 snapshot, auth on | iceberg-rust reports an unexpected server error; `tables_can_be_registered` accepts either symptom |
-| Secrets in `server.properties` / `hibernate.properties` are deprecated | 0.8.0 snapshot | Startup warnings; the playground still renders the STS credential into `server.properties` |
-| Locally vended credentials are not scoped to the table | this stack | e.g. `write.data.path` outside the table's location is accepted; a property of the local static STS token |
+| With auth on, a request to a route UC does not serve (e.g. `register_table`'s) gets 500 `Couldn't unwrap service.` instead of 404 | 0.8.0 snapshot and 0.8.0, auth on | iceberg-rust reports an unexpected server error; `tables_can_be_registered` accepts either symptom |
+| `write.data.path` outside the table's location is accepted | 0.8.0 | The vended session only reaches the table's location, so data writes there fail with S3 `AccessDenied` (before 0.8 this stack vended one unscoped STS credential, and such writes succeeded) |
+| With auth on, every request that names a resource that doesn't exist yet logs WARN `Some resource keys have unresolved ids.` | 0.8.0, auth on | Log noise: creates check for the name first, so a test run logs dozens |
 
 Smaller ones: UC rejects table names with spaces, dots, or non-ASCII characters
 (the last with a misleading 400). Names are case-sensitive, yet columns that

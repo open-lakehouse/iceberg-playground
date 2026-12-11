@@ -121,7 +121,8 @@ pub struct Config {
     /// Bearer token for an auth-enabled UC (`UC_TOKEN`).
     pub token: Option<String>,
     /// Client-side S3 endpoint override (`S3_ENDPOINT_URL`, else local RustFS
-    /// on `RUSTFS_API_PORT`). `None` means real AWS S3.
+    /// on `RUSTFS_API_PORT`). `None` means no override: the endpoint the
+    /// catalog vends (an S3-compatible external location's), else AWS S3.
     pub s3_endpoint: Option<String>,
     /// Region for S3 requests when the catalog does not vend one (`S3_REGION`).
     pub s3_region: String,
@@ -168,7 +169,8 @@ impl Config {
         let rest_uri = set("ICEBERG_REST_URI")
             .unwrap_or_else(|| format!("{}{ICEBERG_REST_PATH}", uc_url.trim_end_matches('/')));
 
-        // Unset -> the local RustFS. Set but empty -> no override (real AWS S3).
+        // Unset -> the local RustFS. Set but empty -> no override: the endpoint
+        // the catalog vends, else real AWS S3.
         let s3_endpoint = match get("S3_ENDPOINT_URL") {
             Some(v) if v.trim().is_empty() => None,
             Some(v) => Some(v),
@@ -207,8 +209,9 @@ impl Config {
             ensure!(
                 is_http_url(endpoint),
                 "S3_ENDPOINT_URL must be an http(s) URL such as http://localhost:9100, got \
-                 {endpoint:?}. It is where the client reaches S3, not a bucket: for AWS S3 set \
-                 it empty (`S3_ENDPOINT_URL=`); buckets come from each table's location"
+                 {endpoint:?}. It is where the client reaches S3, not a bucket: to use the \
+                 endpoint the catalog vends (or AWS S3), set it empty (`S3_ENDPOINT_URL=`); \
+                 buckets come from each table's location"
             );
         }
         Ok(())
@@ -220,11 +223,15 @@ impl Config {
     ///
     /// 1. the per-table `config` Unity Catalog returns from `loadTable` /
     ///    `createTable`: short-lived S3 credentials (`s3.access-key-id`,
-    ///    `s3.secret-access-key`, `s3.session-token`) and `client.region`;
+    ///    `s3.secret-access-key`, `s3.session-token`) and `client.region`, and
+    ///    since 0.8, for S3-compatible storage, the external location's
+    ///    `s3.endpoint` and `s3.path-style-access`;
     /// 2. these catalog properties, which iceberg-rust layers *on top*.
     ///
     /// So this never sets S3 credentials: they would shadow the vended ones.
-    /// It only adds what the server cannot know: where the client reaches S3.
+    /// It only sets where the client reaches S3. The bundled stack vends
+    /// RustFS's in-network endpoint (`http://rustfs:9000`), which the host
+    /// cannot resolve, so `S3_ENDPOINT_URL` replaces it.
     pub fn catalog_props(&self) -> HashMap<String, String> {
         let mut props = HashMap::from([
             (REST_CATALOG_PROP_URI.to_string(), self.rest_uri.clone()),
@@ -552,7 +559,7 @@ mod tests {
         assert!(c.uc_url.starts_with("https://"), "{}", c.uc_url);
         assert_eq!(
             c.s3_endpoint, None,
-            "S3_ENDPOINT_URL= must mean real AWS S3"
+            "S3_ENDPOINT_URL= must mean no override (the vended endpoint, else AWS S3)"
         );
         assert_eq!(c.token, None, "no token in the template");
     }

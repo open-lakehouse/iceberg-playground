@@ -52,7 +52,7 @@ with open(os.path.join(os.environ["FAKE_LOG"], "calls.jsonl"), "a") as f:
 """
 ANSWERS = {
     "cargo": "",
-    # `compose exec ... cat token.txt` (UC_AUTHORIZATION=enable) and `compose ps`.
+    # `compose exec ... ./bin/uc-admin-token` (UC_AUTHORIZATION=enable) and `compose ps`.
     "docker": 'print("{}" if "exec" in sys.argv else "dummy/compose-image")'.format(LOCAL_ADMIN_TOKEN),
     # _wait-uc and catalog-create only look at the status code.
     "curl": 'print("200", end="")',
@@ -239,11 +239,17 @@ class JustfileEnvTest(unittest.TestCase):
         self.assertNotIn("PLAYGROUND_ENV_FILE", env)
 
     def test_local_admin_token_still_used_with_auth_enabled(self):
-        # Blank UC_TOKEN + UC_AUTHORIZATION=enable: the local server's admin token.
+        # Blank UC_TOKEN + UC_AUTHORIZATION=enable: an admin token from the local
+        # server. Since UC 0.8 the server keeps no token.txt; bin/uc-admin-token
+        # signs a token with the server's key.
         local = dict(LOCAL_DOTENV, UC_TOKEN="")
         (self.root / ".env").write_text(dotenv(local))
         self.just("rust::test")
         self.assertEqual(self.only_cargo_env()["UC_TOKEN"], LOCAL_ADMIN_TOKEN)
+        execs = [c["argv"] for c in self.calls("docker") if "exec" in c["argv"]]
+        self.assertTrue(execs, "the admin token was not read from the unitycatalog container")
+        for argv in execs:
+            self.assertEqual(argv[argv.index("exec"):], ["exec", "-T", "unitycatalog", "./bin/uc-admin-token"])
 
     def test_test_needs_no_stack(self):
         local = dict(LOCAL_DOTENV, UC_AUTHORIZATION="disable")
