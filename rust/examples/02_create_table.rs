@@ -12,8 +12,19 @@
 //! On `create_table` Unity Catalog picks the table location under its managed
 //! storage root, writes the first `metadata.json` to S3 itself, and returns it.
 //! No data files exist yet: an Iceberg table starts with zero snapshots.
+//!
+//! The table is Iceberg format **v3**. Next to v2's sequence numbers and row
+//! deletes, v3 adds:
+//!
+//! * **row lineage**: every row gets a stable ID when it is first committed,
+//!   which lesson 03 shows on each append;
+//! * **default values** for columns added later (`initial-default`);
+//! * new types: `variant`, `geometry`, `geography`, and nanosecond timestamps
+//!   (Unity Catalog 0.8 rejects nanosecond timestamps; see the README's known
+//!   gaps);
+//! * deletion vectors in place of position delete files.
 
-use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
+use iceberg::spec::{FormatVersion, NestedField, PrimitiveType, Schema, TableProperties, Type};
 use iceberg::{Catalog, TableCreation};
 use iceberg_playground::{Config, connect, lesson_namespace, lesson_table};
 
@@ -41,8 +52,15 @@ async fn main() -> anyhow::Result<()> {
     if catalog.table_exists(&ident).await? {
         if !recreate {
             let table = catalog.load_table(&ident).await?;
-            println!("{ident} already exists (pass --recreate to start over)\n");
-            println!("{}", table.metadata().current_schema());
+            let version = table.metadata().format_version();
+            println!("{ident} already exists (pass --recreate to start over)");
+            if version < FormatVersion::V3 {
+                println!(
+                    "  It is format {version:?}, from before the playground moved to v3. \
+                     --recreate starts over as v3."
+                );
+            }
+            println!("\n{}", table.metadata().current_schema());
             return Ok(());
         }
         catalog.drop_table(&ident).await?;
@@ -70,13 +88,26 @@ async fn main() -> anyhow::Result<()> {
     let creation = TableCreation::builder()
         .name(ident.name().to_string())
         .schema(schema)
-        // No `location`: UC manages it. Format version defaults to 2.
+        // No `location`: UC manages it.
+        //
+        // Ask for v3 with the `format-version` table property, which is how an
+        // Iceberg REST request carries the version. iceberg-rust 0.11's REST
+        // client does not send `TableCreation::format_version`, so
+        // `.format_version(V3)` alone would create a v2 table. (iceberg-rust's
+        // catalogs that write metadata themselves, such as the in-memory one,
+        // are the other way around: they read `format_version` and reject the
+        // property.)
+        .properties([(
+            TableProperties::PROPERTY_FORMAT_VERSION.to_string(),
+            "3".to_string(),
+        )])
         .build();
 
     let table = catalog.create_table(&namespace, creation).await?;
     let md = table.metadata();
     println!("created {ident}");
     println!("  format version   : {:?}", md.format_version());
+    println!("  next row id      : {}", md.next_row_id());
     println!("  table uuid       : {}", md.uuid());
     println!("  location         : {}", md.location());
     println!(

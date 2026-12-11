@@ -36,8 +36,13 @@ async fn main() -> anyhow::Result<()> {
         md.current_snapshot_id()
     );
     for s in &snapshots {
+        // v3 row lineage: the block of row IDs each snapshot assigned.
+        let row_ids = match (s.first_row_id(), s.added_rows_count()) {
+            (Some(first), Some(added)) => format!("{first}..{}", first.saturating_add(added)),
+            _ => "-".into(),
+        };
         println!(
-            "  seq {:>2}  id {:<20} parent {:<20} {:<8} total-records={}",
+            "  seq {:>2}  id {:<20} parent {:<20} {:<8} total-records={:<3} row-ids={row_ids}",
             s.sequence_number(),
             s.snapshot_id(),
             s.parent_snapshot_id().map_or("-".into(), |p| p.to_string()),

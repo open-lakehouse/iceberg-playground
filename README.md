@@ -13,8 +13,10 @@ Supports **iceberg-rust** today, with iceberg-go and Java Iceberg to follow.
 - The clients run on your host. For each table, UC asks RustFS for a short-lived
   session that only reaches the table's files and vends it, so clients only need
   to know where the catalog and the object store are.
-- Experimental. Format v3 already works with iceberg-rust (see
-  [Known gaps](#known-gaps)); v4 will follow as clients support it.
+- Tables are Iceberg format v3. Lesson 02 creates `rides` as v3 and every
+  conformance case runs on v3 tables, so row lineage and column defaults are
+  part of what they cover ([Known gaps](#known-gaps) lists what doesn't work
+  yet). Experimental; v4 will follow as clients support it.
 
 ```
  iceberg-rust (host) ──Iceberg REST──▶ unitycatalog :8181 ──JDBC──▶ postgres
@@ -58,14 +60,20 @@ Each lesson is a small, commented program. They build on one table,
 | Lesson | Run | Covers |
 |---|---|---|
 | 01 connect | `just rust::lesson 01` | `RestCatalog`, the UC `warehouse` = catalog-name handshake, namespaces |
-| 02 create table | `just rust::lesson 02 [--recreate]` | Schemas, field IDs, identifier fields, `TableCreation` |
-| 03 append | `just rust::lesson 03` | Arrow → Parquet writer stack, `fast_append` transactions, snapshots |
+| 02 create table | `just rust::lesson 02 [--recreate]` | Schemas, field IDs, identifier fields, `TableCreation`, format v3 through the `format-version` property |
+| 03 append | `just rust::lesson 03` | Arrow → Parquet writer stack, `fast_append` transactions, snapshots, v3 row IDs |
 | 04 scan | `just rust::lesson 04` | Projections, predicates, file pruning with `plan_files` |
-| 05 time travel | `just rust::lesson 05` | Snapshot history, `inspect()` metadata tables, reading old snapshots |
+| 05 time travel | `just rust::lesson 05` | Snapshot history with each snapshot's row IDs, `inspect()` metadata tables, reading old snapshots |
 | 06 SQL | `just rust::lesson 06` | DataFusion over the catalog: `SELECT`, `INSERT INTO`, quoted identifiers that preserve configured names (first build is slow) |
 
 You can also run them directly: `cd rust && cargo run --example 03_append`. The
 crate reads the repo-root `.env` itself, so `just` isn't required.
+
+A `rides` table from before the move to v3 stays v2: lesson 02 says so, and
+`--recreate` starts over as v3. To upgrade a table in place instead, commit
+`tx.upgrade_table_version().set_format_version(FormatVersion::V3)`. The upgrade
+is metadata-only, and the next append assigns row IDs to the existing rows too
+(the `v2_tables_upgrade_to_v3` case).
 
 Lesson 06 quotes the catalog, namespace, and table as separate SQL identifiers.
 Mixed-case names, hyphens, keywords, and embedded double quotes therefore retain
@@ -90,6 +98,11 @@ the iceberg-rust API it uses) and runs once per backend:
 - **memory**: iceberg-rust's in-memory catalog and storage. iceberg-rust on its
   own, no server: the reference column.
 - **unity**: the same client through Unity Catalog's Iceberg REST catalog.
+
+Every case works on format v3 tables unless it is about the format version
+itself. Each backend gets the request it honours: the `format-version` property
+for Unity Catalog, `TableCreation::format_version` for the in-memory catalog
+(see the two `format_version_*` gaps below).
 
 Each backend declares, per case, whether it is expected to work, has a
 documented gap, or does not apply. A gap in both columns is an iceberg-rust gap;
@@ -290,8 +303,8 @@ These return incorrect data without an error, so they matter most.
 | Gap | Hits | Symptom | Workaround | Case |
 |---|---|---|---|---|
 | Table returned by a commit has no vended S3 credentials | iceberg-rust REST client (unity) | The next data write fails: `failed to load signing credential` | `iceberg_playground::commit` reloads the table | `committed_table_can_keep_writing` |
-| `TableCreation::format_version` is not sent | iceberg-rust REST client (unity) | Asking for v3 creates v2 without an error | Table property `format-version=3` | `format_version_v3_is_honored` |
-| …but that property is rejected by non-REST catalogs | iceberg-rust (memory) | `Table properties should not contain reserved properties` | `TableCreation::format_version` there; neither form works for both | `format_version_property_creates_v3` |
+| `TableCreation::format_version` is not sent | iceberg-rust REST client (unity) | Asking for v3 creates v2 without an error | Table property `format-version=3`, as lesson 02 does | `format_version_v3_is_honored` |
+| …but that property is rejected by non-REST catalogs | iceberg-rust (memory) | `Table properties should not contain reserved properties` | `TableCreation::format_version` there; neither form works for both, so the suite picks one per backend | `format_version_property_creates_v3` |
 | Partition spec without `spec-id` / field `field-id` | UC's Java parser (unity) | `create_table` → 400 `Cannot parse missing int: spec-id`; with auth on, also a 400 NPE on `partitionId()` | `.with_spec_id(0)` plus an `UnboundPartitionField` with `field_id(1000)` | `partition_spec_ids_are_optional` |
 | Partitioned writes | the playground (both) | `append_batches` / lesson 03 use the unpartitioned writer, so writes to partitioned tables are rejected (`DataInvalid`) | A partitioning writer (`FanoutWriter`), not in this repo yet | `unpartitioned_writer_rejects_partitioned_tables` |
 | `update_namespace` refused client-side | iceberg-rust REST client (unity) | `FeatureUnsupported`, without a request; UC does serve `POST /namespaces/{ns}/properties` | Call it over REST | `namespace_properties_can_be_updated` |

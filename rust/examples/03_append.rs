@@ -21,6 +21,14 @@
 //! The Arrow schema must be derived *from the Iceberg schema*: it carries each
 //! column's field ID as `PARQUET:field_id` metadata, which is how readers map
 //! Parquet columns back to Iceberg fields.
+//!
+//! On a v3 table the commit also assigns **row IDs** (row lineage): the
+//! snapshot claims the next block of IDs, one per new row, starting at the
+//! table's `next-row-id`. On the first append after an upgrade from v2, the
+//! block also covers every row written before the upgrade. Nothing extra goes
+//! into the data files: a row's ID is its data file's first row ID plus its
+//! position in the file. Engines that rewrite files (compaction, updates)
+//! carry the ID over, so it follows the row rather than the file.
 
 use std::sync::Arc;
 
@@ -171,6 +179,28 @@ async fn main() -> anyhow::Result<()> {
             "  {key:<17} {}",
             summary.get(key).map_or("-", String::as_str)
         );
+    }
+    // v3 row lineage: the block of row IDs this snapshot assigned. That is one
+    // per row it added, plus, on the first append after an upgrade from v2,
+    // one per row written before the upgrade.
+    match (snapshot.first_row_id(), snapshot.added_rows_count()) {
+        (Some(first), Some(assigned)) => {
+            println!(
+                "  row ids           {first}..{} (next-row-id is now {})",
+                first.saturating_add(assigned),
+                table.metadata().next_row_id()
+            );
+            if assigned > n as u64 {
+                println!(
+                    "                    {} of them for rows written before the upgrade to v3",
+                    assigned - n as u64
+                );
+            }
+        }
+        _ => println!(
+            "  row ids           - (format {:?} has no row lineage)",
+            table.metadata().format_version()
+        ),
     }
     println!(
         "  metadata.json     {}",

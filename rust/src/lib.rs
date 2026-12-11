@@ -829,6 +829,7 @@ mod tests {
         use datafusion::prelude::SessionContext;
         use iceberg::TableCreation;
         use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+        use iceberg::spec::FormatVersion;
         use iceberg_datafusion::IcebergCatalogProvider;
 
         use super::*;
@@ -859,9 +860,12 @@ mod tests {
                         .into(),
                 ])
                 .build()?;
+            // v3, like the lesson table. The in-memory catalog reads
+            // `format_version` (and rejects the `format-version` property).
             let creation = TableCreation::builder()
                 .name(LESSON_TABLE.to_string())
                 .schema(schema)
+                .format_version(FormatVersion::V3)
                 .build();
             catalog.create_table(&lesson_namespace(), creation).await?;
             Ok(Arc::new(
