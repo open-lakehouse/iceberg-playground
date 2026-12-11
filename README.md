@@ -6,9 +6,10 @@ using the actual Iceberg REST Catalog (IRC):
 Supports **iceberg-rust** today, with iceberg-go and Java Iceberg to follow.
 
 - The catalog implementation here is [**Unity Catalog**](https://unitycatalog.io), which serves
-  native Iceberg tables over the Iceberg REST protocol. The default image is the `newfrontdocker`
-  0.8.0 release; `UC_IMAGE` in `.env` selects another 0.8+ build. Table data lives on **RustFS**
-  (S3-compatible) and catalog metadata in **Postgres**, all via docker compose.
+  native Iceberg tables over the Iceberg REST protocol. The default image is the official
+  `unitycatalog/unitycatalog` 0.8.0 release; `UC_IMAGE` in `.env` selects another 0.8+ build.
+  Table data lives on **RustFS** (S3-compatible) and catalog metadata in **Postgres**, all via
+  docker compose.
 - The clients run on your host. For each table, UC asks RustFS for a short-lived
   session that only reaches the table's files and vends it, so clients only need
   to know where the catalog and the object store are.

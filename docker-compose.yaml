@@ -24,12 +24,12 @@ name: iceberg-playground
 # COMPOSE_PROJECT_NAME and ports in its .env. Version tags document the release; the multi-arch index digests
 # keep every image immutable across Intel and ARM hosts.
 
-# Unity Catalog's image, shared by the server and its two one-shot helpers. It
-# is selectable so one test run can be compared across UC builds (`just test-it`
-# prints which image it ran against). Builds before 0.8.0 do not work with this
-# stack: they have no --upgrade-schema step and no s3_compatible_access_key
-# storage credentials.
-x-unitycatalog-image: &unitycatalog-image ${UC_IMAGE:-newfrontdocker/unitycatalog:v0.8.0@sha256:815122bc8036c4ecc58ced10786046e03cfa3b41aae9f54e9dc09aaa581e1c94}
+# Unity Catalog's image, shared by the server and its two one-shot helpers: the
+# official 0.8.0 release by default. It is selectable so one test run can be
+# compared across UC builds (`just test-it` prints which image it ran against).
+# Builds before 0.8.0 do not work with this stack: they have no --upgrade-schema
+# step and no s3_compatible_access_key storage credentials.
+x-unitycatalog-image: &unitycatalog-image ${UC_IMAGE:-unitycatalog/unitycatalog:v0.8.0@sha256:204992385962d650fc452e109a545cb16a83968dde5085b4b717661040957831}
 
 services:
   # Unity Catalog: native Iceberg tables through the Iceberg REST catalog at
