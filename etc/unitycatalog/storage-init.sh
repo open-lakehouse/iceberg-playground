@@ -37,10 +37,15 @@ fail() {
 }
 
 # With auth on, act as the admin: bin/uc-admin-token signs a token with the
-# server's key, read from etc/conf (the uc_conf volume).
+# server's key, read from etc/conf (the uc_conf volume). Only its stdout is the
+# token: anything it prints to stderr, such as a JVM notice, goes to this
+# service's log, where it can't end up inside the bearer token.
 token=""
 if [ "${UC_AUTHORIZATION:-disable}" = enable ]; then
-  token="$(./bin/uc-admin-token 2>&1)" || fail "could not create an admin token:" "$token"
+  if ! token="$(./bin/uc-admin-token)" || [ -z "$token" ]; then
+    log "could not create an admin token; bin/uc-admin-token's message is above" >&2
+    exit 1
+  fi
 fi
 
 uc() {
