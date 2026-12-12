@@ -33,3 +33,6 @@ rustc-ice-*.txt
 .DS_Store
 
 __pycache__
+
+# `just wire-log` output
+/wire-log/

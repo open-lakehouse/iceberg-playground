@@ -228,6 +228,33 @@ class JustfileEnvTest(unittest.TestCase):
         self.assertRegex(uses[1][1], r'^\{\{quote\(just_executable\(\)\)\}\} --dotenv-path "\$PWD/\.env\.\$name" "\$@"$')
         self.assertTrue(all(path == "Justfile" for path, _ in uses), uses)
 
+    # ---- wire-log -------------------------------------------------------------
+
+    def test_wire_log_runs_the_recipe_against_the_proxies(self):
+        shutil.copy(REPO / "scripts" / "wire-log.py", self.root / "scripts" / "wire-log.py")
+        ports = {"WIRE_LOG_REST_PORT": "0", "WIRE_LOG_S3_PORT": "0"}  # free ones, whatever else is running
+        result = self.just("wire-log", "rust::lesson", "02", "--recreate", extra_env=ports)
+        cargo = self.calls("cargo")
+        self.assertEqual(len(cargo), 1, cargo)
+        self.assertEqual(cargo[0]["argv"], ["run", "--quiet", "--example", "02_create_table", "--", "--recreate"])
+        env = cargo[0]["env"]
+        # The proxies, not the endpoints in .env: those are where the proxies forward.
+        self.assertRegex(env["UC_URL"], r"^http://localhost:[1-9][0-9]*$")
+        self.assertEqual(env["ICEBERG_REST_URI"], env["UC_URL"] + "/api/2.1/unity-catalog/iceberg")
+        self.assertRegex(env["S3_ENDPOINT_URL"], r"^http://localhost:[1-9][0-9]*$")
+        self.assertIn("-> local-dotenv.invalid:8181", result.stderr)
+        self.assertIn("-> local-dotenv-s3.invalid:9100", result.stderr)
+        # A failing recipe's exit status comes back through the proxies.
+        failed = self.just("wire-log", "rust::lesson", "99", extra_env=ports, check=False)
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertIn("No lesson matching '99'", failed.stderr)
+
+    def test_wire_log_is_local_only(self):
+        result = self.just("on", "ecs", "wire-log", "rust::test", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("current target is ecs", result.stderr)
+        self.assertEqual(self.calls("cargo"), [])
+
     # ---- local runs are unchanged --------------------------------------------
 
     def test_local_test_it_uses_the_local_dotenv(self):

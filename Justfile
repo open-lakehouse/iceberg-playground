@@ -29,6 +29,9 @@ iceberg_rest_uri := if env("ICEBERG_REST_URI", "") == "" { uc_api + "/iceberg" }
 catalog := if env("UC_ICEBERG_CATALOG", "") == "" { "unity" } else { env("UC_ICEBERG_CATALOG") }
 rustfs_api_port := if env("RUSTFS_API_PORT", "") == "" { "9100" } else { env("RUSTFS_API_PORT") }
 rustfs_console_port := if env("RUSTFS_CONSOLE_PORT", "") == "" { "9101" } else { env("RUSTFS_CONSOLE_PORT") }
+# Where `wire-log` forwards S3 requests: S3_ENDPOINT_URL, else (unset or blank)
+# the local RustFS. The endpoint UC vends only resolves inside the compose network.
+s3_endpoint := if env("S3_ENDPOINT_URL", "") == "" { "http://localhost:" + rustfs_api_port } else { env("S3_ENDPOINT_URL") }
 
 compose := "docker compose"
 
@@ -135,6 +138,23 @@ ps: _local
 [group('stack')]
 logs *service: _local
     {{compose}} logs -f {{service}}
+
+# Two proxies on 127.0.0.1 (scripts/wire-log.py) print and log, credentials
+# redacted, every request a client makes to Unity Catalog and to RustFS, in
+# wire-log/requests.jsonl. Given a recipe, they run it with UC_URL,
+# ICEBERG_REST_URI and S3_ENDPOINT_URL pointing at them, and stop when it
+# exits; with none, they serve until Ctrl-C. WIRE_LOG_REST_PORT and
+# WIRE_LOG_S3_PORT move them from 18181 and 19100.
+# Log a recipe's Iceberg REST and S3 requests: `just wire-log rust::lesson 03`.
+[group('stack')]
+[positional-arguments]
+wire-log *recipe: _local
+    #!/usr/bin/env bash
+    set -euo pipefail
+    proxy=(python3 -I scripts/wire-log.py --rest-uri {{quote(iceberg_rest_uri)}} --s3-endpoint {{quote(s3_endpoint)}}
+        --rest-port "${WIRE_LOG_REST_PORT:-18181}" --s3-port "${WIRE_LOG_S3_PORT:-19100}")
+    if [ "$#" -eq 0 ]; then exec "${proxy[@]}"; fi
+    exec "${proxy[@]}" -- {{just_self}} "$@"
 
 # Print the endpoints clients and humans use.
 [group('stack')]
