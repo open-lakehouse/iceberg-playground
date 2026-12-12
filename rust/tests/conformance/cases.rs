@@ -15,8 +15,8 @@ use futures::TryStreamExt;
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::expr::{Predicate, Reference};
 use iceberg::spec::{
-    Datum, FormatVersion, Literal, NestedField, PrimitiveType, Schema, Transform, Type,
-    UnboundPartitionField, UnboundPartitionSpec,
+    Datum, FormatVersion, Literal, NestedField, PrimitiveType, Schema, TableProperties, Transform,
+    Type, UnboundPartitionField, UnboundPartitionSpec,
 };
 use iceberg::table::Table;
 use iceberg::transaction::{AddColumn, ApplyTransactionAction, Transaction};
@@ -76,10 +76,12 @@ pub fn all() -> Vec<Case> {
         case!(playground_commit_rejects_a_recreate_before_its_reload, memory: Works, unity: Works),
         case!(concurrent_appends_lose_no_commits, memory: Works, unity: Works),
         case!(concurrent_appends_all_succeed, memory: Works, unity: Works),
+        case!(concurrent_appends_get_distinct_row_ids, memory: Works, unity: Works),
         // ---- Table creation ----
         case!(format_version_v3_is_honored,
             memory: Works,
             unity: gap("iceberg-rust's REST CreateTableRequest has no format-version field", &["got V2"])),
+        case!(v2_tables_upgrade_to_v3, memory: Works, unity: Works),
         case!(format_version_property_creates_v3,
             memory: gap("iceberg-rust's TableMetadataBuilder rejects format-version as a reserved property, so non-REST catalogs need TableCreation::format_version", &["reserved properties"]),
             unity: Works),
@@ -110,22 +112,39 @@ fn creation(name: &str, schema: Schema) -> TableCreation {
         .build()
 }
 
-/// A v3 table, asked for the way each backend honours (see the
-/// `format_version_*` cases).
-fn v3_creation(cx: &Ctx, name: &str, schema: Schema) -> TableCreation {
-    let builder = TableCreation::builder()
-        .name(name.to_string())
-        .schema(schema);
-    match cx.backend {
-        Backend::Memory => builder.format_version(FormatVersion::V3).build(),
-        Backend::Unity => builder
-            .properties([("format-version".to_string(), "3".to_string())])
-            .build(),
+/// `creation` as a format v3 table, asked for the way `backend` honours. The
+/// in-memory catalog reads `TableCreation::format_version`, which
+/// iceberg-rust's REST client does not send, so for Unity Catalog the request
+/// carries the `format-version` property instead (see the `format_version_*`
+/// cases).
+fn as_v3(backend: Backend, mut creation: TableCreation) -> TableCreation {
+    match backend {
+        Backend::Memory => creation.format_version = FormatVersion::V3,
+        Backend::Unity => {
+            creation.properties.insert(
+                TableProperties::PROPERTY_FORMAT_VERSION.to_string(),
+                "3".to_string(),
+            );
+        }
     }
+    creation
 }
 
-/// Create a table in the case's namespace and return a *loaded* handle.
+/// Create a format v3 table in the case's namespace and return a *loaded*
+/// handle. Every case works on v3 tables unless it is about the format version
+/// itself, which uses [`create_as_given`].
 async fn create(cx: &Ctx, creation: TableCreation) -> anyhow::Result<Table> {
+    let table = create_as_given(cx, as_v3(cx.backend, creation)).await?;
+    ensure!(
+        table.metadata().format_version() == FormatVersion::V3,
+        "asked for a v3 table, got {:?}",
+        table.metadata().format_version()
+    );
+    Ok(table)
+}
+
+/// Create exactly `creation`, in whatever format version it asks for.
+async fn create_as_given(cx: &Ctx, creation: TableCreation) -> anyhow::Result<Table> {
     let created = cx.catalog.create_table(&cx.ns, creation).await?;
     Ok(cx.catalog.load_table(created.identifier()).await?)
 }
@@ -529,7 +548,7 @@ async fn readded_column_reads_as_null(cx: Ctx) -> anyhow::Result<()> {
 /// that default, and filters must agree with what is read.
 async fn v3_initial_default_column_is_filterable(cx: Ctx) -> anyhow::Result<()> {
     let catalog = cx.catalog.as_ref();
-    let table = create(&cx, v3_creation(&cx, "defaults", people_schema())).await?;
+    let table = create(&cx, creation("defaults", people_schema())).await?;
     let table = append_batches(catalog, &table, [people(&table, 0..3)]).await?;
 
     let tx = Transaction::new(&table);
@@ -643,7 +662,7 @@ async fn v3_time_and_nanosecond_types_round_trip(cx: Ctx) -> anyhow::Result<()> 
             NestedField::optional(3, "ts_ns", Type::Primitive(PrimitiveType::TimestampNs)).into(),
         ])
         .build()?;
-    let table = create(&cx, v3_creation(&cx, "times", schema)).await?;
+    let table = create(&cx, creation("times", schema)).await?;
     let arrow = Arc::new(schema_to_arrow_schema(table.metadata().current_schema())?);
     let (micros, nanos) = (45_296_000_001_i64, 1_700_000_000_123_456_789_i64);
     let batch = RecordBatch::try_new(
@@ -717,7 +736,7 @@ async fn playground_commit_rejects_a_stale_handle(cx: Ctx) -> anyhow::Result<()>
 /// returned as the one just written to.
 async fn playground_commit_rejects_a_recreate_before_its_reload(cx: Ctx) -> anyhow::Result<()> {
     let table = create_people(&cx, "reborn").await?;
-    let catalog = RecreateAfterCommit::new(cx.catalog.clone());
+    let catalog = RecreateAfterCommit::new(cx.catalog.clone(), cx.backend);
     let tx = Transaction::new(&table);
     let tx = tx
         .update_table_properties()
@@ -750,13 +769,16 @@ async fn playground_commit_rejects_a_recreate_before_its_reload(cx: Ctx) -> anyh
 #[derive(Debug)]
 struct RecreateAfterCommit {
     inner: Arc<dyn Catalog>,
+    /// Which v3 request `inner` honours, for the table it recreates.
+    backend: Backend,
     fired: std::sync::atomic::AtomicBool,
 }
 
 impl RecreateAfterCommit {
-    fn new(inner: Arc<dyn Catalog>) -> Self {
+    fn new(inner: Arc<dyn Catalog>, backend: Backend) -> Self {
         Self {
             inner,
+            backend,
             fired: Default::default(),
         }
     }
@@ -774,7 +796,7 @@ impl Catalog for RecreateAfterCommit {
             let ident = committed.identifier();
             self.inner.drop_table(ident).await?;
             let schema = committed.metadata().current_schema().as_ref().clone();
-            let creation = creation(ident.name(), schema);
+            let creation = as_v3(self.backend, creation(ident.name(), schema));
             self.inner.create_table(ident.namespace(), creation).await?;
         }
         Ok(committed)
@@ -891,6 +913,46 @@ async fn concurrent_appends_all_succeed(cx: Ctx) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// v3 row lineage under contention: a writer that retries after losing a race
+/// must take the next free row IDs. Each append adds 5 rows to an empty table,
+/// so the committed snapshots' ranges must lie end to end from 0, 5 IDs each,
+/// up to the table's next-row-id.
+async fn concurrent_appends_get_distinct_row_ids(cx: Ctx) -> anyhow::Result<()> {
+    let (ident, _) = race_appends(&cx, 4).await?;
+    let table = cx.catalog.load_table(&ident).await?;
+    let mut ranges = Vec::new();
+    for s in table.metadata().snapshots() {
+        let (Some(first), Some(added)) = (s.first_row_id(), s.added_rows_count()) else {
+            bail!("snapshot {} has no row range", s.snapshot_id());
+        };
+        let Some(end) = first.checked_add(added) else {
+            bail!("snapshot {} has an overflowing row range", s.snapshot_id());
+        };
+        ranges.push(first..end);
+    }
+    ensure!(
+        ranges.len() >= 2,
+        "only {} append(s) committed, so no ranges raced",
+        ranges.len()
+    );
+    ranges.sort_by_key(|r| r.start);
+    ensure!(
+        ranges.iter().all(|r| r.end - r.start == 5),
+        "each append adds 5 rows, but the snapshots claimed {ranges:?}"
+    );
+    ensure!(
+        ranges[0].start == 0 && ranges.windows(2).all(|w| w[0].end == w[1].start),
+        "the snapshots' row ranges overlap or leave gaps: {ranges:?}"
+    );
+    let end = ranges.last().map_or(0, |r| r.end);
+    ensure!(
+        table.metadata().next_row_id() == end,
+        "next-row-id is {} after the ranges {ranges:?}",
+        table.metadata().next_row_id()
+    );
+    Ok(())
+}
+
 // ---- Table creation -------------------------------------------------------------
 
 async fn format_version_v3_is_honored(cx: Ctx) -> anyhow::Result<()> {
@@ -899,7 +961,7 @@ async fn format_version_v3_is_honored(cx: Ctx) -> anyhow::Result<()> {
         .schema(people_schema())
         .format_version(FormatVersion::V3)
         .build();
-    let table = create(&cx, creation).await?;
+    let table = create_as_given(&cx, creation).await?;
     ensure!(
         table.metadata().format_version() == FormatVersion::V3,
         "got {:?}",
@@ -909,7 +971,15 @@ async fn format_version_v3_is_honored(cx: Ctx) -> anyhow::Result<()> {
 }
 
 async fn format_version_property_creates_v3(cx: Ctx) -> anyhow::Result<()> {
-    let table = create_people_with(&cx, "prop_v3", &[("format-version", "3")]).await?;
+    let creation = TableCreation::builder()
+        .name("prop_v3".into())
+        .schema(people_schema())
+        .properties([(
+            TableProperties::PROPERTY_FORMAT_VERSION.to_string(),
+            "3".to_string(),
+        )])
+        .build();
+    let table = create_as_given(&cx, creation).await?;
     ensure!(
         table.metadata().format_version() == FormatVersion::V3,
         "got {:?}",
@@ -918,6 +988,41 @@ async fn format_version_property_creates_v3(cx: Ctx) -> anyhow::Result<()> {
     // v3 row lineage: appended rows are assigned row IDs.
     let table = append_batches(cx.catalog.as_ref(), &table, [people(&table, 0..4)]).await?;
     ensure!(table.metadata().next_row_id() == 4);
+    Ok(())
+}
+
+/// Upgrading is a metadata-only commit. The first append after it writes a v3
+/// manifest list, which assigns row IDs to the rows written before the upgrade
+/// as well as the new ones.
+async fn v2_tables_upgrade_to_v3(cx: Ctx) -> anyhow::Result<()> {
+    let catalog = cx.catalog.as_ref();
+    let table = create_as_given(&cx, creation("upgraded", people_schema())).await?;
+    ensure!(
+        table.metadata().format_version() == FormatVersion::V2,
+        "created {:?}",
+        table.metadata().format_version()
+    );
+    let table = append_batches(catalog, &table, [people(&table, 0..3)]).await?;
+
+    let tx = Transaction::new(&table);
+    let tx = tx
+        .upgrade_table_version()
+        .set_format_version(FormatVersion::V3)
+        .apply(tx)?;
+    let table = commit(tx, &table, catalog).await?;
+    ensure!(
+        table.metadata().format_version() == FormatVersion::V3,
+        "after the upgrade: {:?}",
+        table.metadata().format_version()
+    );
+
+    let table = append_batches(catalog, &table, [people(&table, 3..5)]).await?;
+    ensure!(
+        table.metadata().next_row_id() == 5,
+        "next-row-id is {} after 3 rows written as v2 and 2 as v3",
+        table.metadata().next_row_id()
+    );
+    ensure!(rows(&scan(&table, None).await?) == 5);
     Ok(())
 }
 
